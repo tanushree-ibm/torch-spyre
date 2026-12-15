@@ -128,6 +128,7 @@ see [Adding Operations](../compiler/adding_operations.md).
 | `torch.cumsum` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.any` | Y | | CPU fallback | `all_out` overload only; runs on CPU |
 | `torch.index_copy` | Y | | CPU fallback | Eager only; runs on CPU |
+| `torch.take` | Y | Y | Spyre | Eager kernel for `aten::take` (and `take.out`); compiled lowering to a 1-D gather. A non-1-D source is first copied to a realized 1-D buffer (workaround for #3732). Same index limits as `x[index]` |
 
 > **Column key:**
 >
