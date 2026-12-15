@@ -20,14 +20,6 @@ is a host library function (`torch_spyre.ops.fft` / `ifft` / `fft2` / `ifft2` /
 matmul on device, while the complex packing and the fp16 casts stay on the
 host. `torch.fft.*` itself is not supported on the device (it is complex).
 
-Stateless seeded random numbers on the device come from two library functions,
-used around and inside a compiled graph:
-`torch_spyre.ops.stateless_rng_keys(seeds, offsets)` builds the key tensor of
-one call on the host (move it with `.to("spyre")`), and
-`torch_spyre.ops.stateless_uniform(keys, cols)` returns `[len(seeds), cols]`
-float32 uniforms in (0, 1) inside the graph. Element `[r, j]` depends only on
-`seeds[r]`, `offsets[r]` and `j`, so a row draws the same numbers in any batch.
-
 ## Operations Table
 
 | Operation | Eager | Compiled | Execution | Notes |
@@ -168,6 +160,7 @@ float32 uniforms in (0, 1) inside the graph. Element `[r, j]` depends only on
 | `torch.embedding` | Y | Y | Spyre | Registered on the compiled path (`ops/eager.py`) |
 | `torch.index_select` | Y | Y | Spyre | Registered on the compiled path (`ops/eager.py`) |
 | `x[index]` (`aten.index.Tensor`) | Y | Y | Spyre | Eager supports one 1-D int32/int64 index on dim 0 (CPU or Spyre), run as `index_select`; an index dtype other than long/int/byte/bool raises `IndexError` as on CPU, and other index forms (including boolean/uint8 masks) and bool source tensors raise `NotImplementedError`. The index is bounds-checked on the host, so a Spyre index takes a D2H round trip; `out=` is not supported. Inherits `index_select`'s limits and compiles once per index length and source shape/layout |
+| `torch.take` | Y | Y | Spyre | Eager kernel for `aten::take` (and `take.out`); compiled lowering to a 1-D gather. A non-1-D source is first copied to a realized 1-D buffer (workaround for #3732). Same index limits as `x[index]` |
 | `torch.index_add` | | Y | Spyre | Compiled only; custom decomposition (gather + add + overwrite-scatter); requires unique indices |
 | `torch.masked_scatter` | Y | Y | Spyre | Custom decomposition; supported for masks that broadcast along the last (stick) dimension, other masks raise `Unsupported` |
 | **Utility** | | | | |
@@ -177,12 +170,6 @@ float32 uniforms in (0, 1) inside the graph. Element `[r, j]` depends only on
 | `torch.isin` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.bitwise_xor` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.bitwise_or` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.argmax` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.argmin` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.cumsum` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.any` | Y | | CPU fallback | `all_out` overload only; runs on CPU |
-| `torch.index_copy` | Y | | CPU fallback | Eager only; runs on CPU |
-| `torch.take` | Y | Y | Spyre | Eager kernel for `aten::take` (and `take.out`); compiled lowering to a 1-D gather. A non-1-D source is first copied to a realized 1-D buffer (workaround for #3732). Same index limits as `x[index]` |
 
 > **Column key:**
 >
