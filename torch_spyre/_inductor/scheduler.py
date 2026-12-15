@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Sequence, Union
+from typing import Iterator, Sequence, Union
 
 import sympy
+import torch
 
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.utils import (
@@ -23,6 +24,7 @@ from torch._inductor.utils import (
     sympy_product,
 )
 from torch._inductor.dependencies import MemoryDep
+from torch._inductor.ir import NoneLayout, Scan
 from torch._inductor.scheduler import (
     BaseScheduling,
     BaseSchedulerNode,
@@ -34,10 +36,16 @@ from torch._inductor.codecache import code_hash
 from torch.utils._ordered_set import OrderedSet
 
 from .spyre_kernel import SpyreKernel
-from .pass_utils import iteration_space, per_core_view_scheduled
+from .ir import FixedTiledLayout
+from .pass_utils import iteration_space, find_scan_var
 from .logging_utils import get_inductor_logger
-from .op_spec import LoopSpec
+from .scratchpad.lx_relayout import (
+    demote_lx_relayout_group,
+    local_lx_emission_contract,
+    materialized_lx_relayout_for_destination,
+)
 from . import config as _spyre_config
+from .errors import Unsupported
 
 logger = get_inductor_logger("scheduler")
 
@@ -45,9 +53,8 @@ logger = get_inductor_logger("scheduler")
 class CountedLoopSchedulerNode(FusedSchedulerNode):
     """A group of SchedulerNodes to be executed inside a counted outer loop.
 
-    Produced by build_loop_scheduler_nodes from SchedulerNodes whose
-    underlying ir.Operation has been stamped with a ``loop_info``
-    (``CoarseTileInfo``) attribute by the coarse-tiling IR pass.
+    Produced as a ``LoopSchedulerNode`` (``loop_scheduler.py``), one per
+    ``LoopNode`` the pre-scheduling passes leave in ``graph.operations``.
 
     loop_count is the trip count of the loop that directly contains this
     group's operations.  For nested loops, the snodes may themselves
@@ -88,394 +95,262 @@ class CountedLoopSchedulerNode(FusedSchedulerNode):
         return False
 
 
-def _loop_group_id(node: BaseSchedulerNode):
-    """Return the loop_group_id of the ir.Operation inside node, or None."""
-    for snode in node.get_nodes():
-        if isinstance(snode, SchedulerNode) and snode.node is not None:
-            loop_info = getattr(snode.node, "loop_info", None)
-            if loop_info is not None:
-                return loop_info.loop_group_id
-    return None
+def _resolve_count_source(loop, source, enclosing: tuple) -> None:
+    """Resolve a pooled FP32 count using STANDARD addressing or the padded
+    DL16_TO_FP32 [1, 32] origin layout.
 
+    A count passed straight in from the host (a graph input) is a kernel
+    input, which ``CountSource`` has no field for yet: it is refused here.
+    Compute it with one device op instead (``active_count=cnt.abs()``)."""
+    from .op_spec import CountSource
 
-def _loop_count(node: BaseSchedulerNode, depth: int) -> sympy.Expr:
-    """Return the loop_count for ``depth`` from the ir.Operation inside node.
+    name = source.buffer
+    buf = V.graph.try_get_buffer(name)
+    if buf is None:
+        raise Unsupported(f"active_count buffer {name} does not exist at codegen")
+    layout = buf.get_layout()
+    if not isinstance(layout, FixedTiledLayout):
+        raise Unsupported(
+            f"active_count buffer {name} has no device layout ({type(layout).__name__})"
+        )
+    if "hbm_pool" not in layout.allocation:
+        where = sorted(layout.allocation) or ["a kernel input"]
+        raise Unsupported(
+            f"active_count buffer {name} is in {where}, not in this bundle's pool; "
+            "the count must be written earlier in the same bundle (a fallback op "
+            "between the count and the loop splits them)"
+        )
+    from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout
 
-    ``loop_count`` on the ir.Operation is a list of trip counts, one per
-    nesting level from outermost to innermost (stamped by coarse_tile()).
-    ``depth`` is the absolute nesting depth being queried (0 = outermost).
-
-    For a flat (depth-1) op, ``loop_count = [K]`` and only depth 0 is valid.
-    For a nested op with ``loop_group_id = (g, 0)``, ``loop_count = [K1, K2]``
-    and depth 0 → K1, depth 1 → K2.
-    """
-    for snode in node.get_nodes():
-        if isinstance(snode, SchedulerNode) and snode.node is not None:
-            loop_info = getattr(snode.node, "loop_info", None)
-            if loop_info is not None:
-                counts: list = loop_info.loop_count
-                gid = loop_info.loop_group_id
-                # coarse_tile stamps one count per nesting level, so
-                # len(counts) == len(gid) always holds.
-                assert len(counts) == len(gid), (
-                    f"loop_count length {len(counts)} != loop_group_id depth {len(gid)}"
-                )
-                if 0 <= depth < len(counts):
-                    return counts[depth]
-    raise AssertionError(f"Node {node.get_name()} has no loop_count for depth {depth}")
-
-
-def _regroup_by_outer_loop_key(
-    nodes: list[BaseSchedulerNode],
-) -> list[BaseSchedulerNode]:
-    """Reorder ``nodes`` so every outermost loop_group_id run is contiguous.
-
-    Inductor's own ``Scheduler.topological_sort_schedule`` runs (twice) before
-    this pass ever sees the node list, via a plain DFS over
-    ``unmet_dependencies``.  That DFS only guarantees a *valid* topological
-    order — it does not preserve the original relative order of mutually
-    independent nodes, so it can interleave unrelated nodes into the middle
-    of what coarse_tile.py built as a single contiguous loop group.
-
-    A naive "stable sort by first occurrence of the group key" is unsound: it
-    can hoist a later group member forward past an interleaved node it
-    genuinely depends on, producing an invalid order. Instead, merge every
-    node sharing an outermost loop_group_id[0] key into one virtual unit for
-    ordering purposes — its dependency set is the union of its members' real
-    unmet_dependencies on buffers produced outside the group — and run a
-    dependency-respecting DFS (mirroring topological_sort_schedule's own
-    shape) over {merged units, ungrouped nodes}. Each unit then expands back
-    into its original members in their original relative order, which is
-    always safe because that intra-group order is coarse_tile's deliberate
-    op sequence, not something this pass reorders.
-
-    The result is a valid topological order (edges are the real edges of the
-    original graph) in which every outermost loop group is contiguous by
-    construction.
-    """
-    name_to_node: dict[str, BaseSchedulerNode] = {}
-    for node in nodes:
-        for name in node.get_buffer_names():
-            name_to_node[name] = node
-
-    outer_key_to_unit: dict[object, list[BaseSchedulerNode]] = {}
-    units: list[Union[BaseSchedulerNode, list[BaseSchedulerNode]]] = []
-    unit_of_node: dict[int, Union[BaseSchedulerNode, list[BaseSchedulerNode]]] = {}
-
-    for node in nodes:
-        gid = _loop_group_id(node)
-        outer_key = gid[0] if gid is not None else None
-        if outer_key is None:
-            units.append(node)
-            unit_of_node[id(node)] = node
-            continue
-        unit = outer_key_to_unit.get(outer_key)
-        if unit is None:
-            unit = []
-            outer_key_to_unit[outer_key] = unit
-            units.append(unit)
-        unit.append(node)
-        unit_of_node[id(node)] = unit
-
-    def unit_key(unit) -> int:
-        return id(unit)
-
-    unit_deps: dict[int, OrderedSet] = {}
-    unit_members: dict[int, list[BaseSchedulerNode]] = {}
-    for unit in units:
-        members = unit if isinstance(unit, list) else [unit]
-        member_ids = {id(m) for m in members}
-        deps: OrderedSet = OrderedSet()
-        for member in members:
-            for dep in member.unmet_dependencies:
-                producer = name_to_node.get(dep.name)
-                if producer is None or id(producer) in member_ids:
-                    continue
-                deps.add(unit_key(unit_of_node[id(producer)]))
-        unit_deps[unit_key(unit)] = deps
-        unit_members[unit_key(unit)] = members
-
-    seen: set = set()
-    ordered_units: list = []
-
-    def visit(key: int) -> None:
-        if key in seen:
-            return
-        seen.add(key)
-        for dep_key in unit_deps[key]:
-            visit(dep_key)
-        ordered_units.append(key)
-
-    for unit in units:
-        visit(unit_key(unit))
-
-    result: list[BaseSchedulerNode] = []
-    for key in ordered_units:
-        result.extend(unit_members[key])
-    return result
-
-
-def _build_loop_group(
-    nodes: list[BaseSchedulerNode], depth: int
-) -> list[BaseSchedulerNode]:
-    """Recursively wrap contiguous runs sharing a loop_group_id into CountedLoopSchedulerNodes.
-
-    depth is the nesting level being processed (0 = outermost).  Each node's
-    loop_group_id is a tuple; we group on element [depth].
-
-    Callers are expected to have already made outermost (depth 0) runs
-    contiguous via ``_regroup_by_outer_loop_key`` — this function itself only
-    scans linearly and does not tolerate gaps.
-    """
-    result: list[BaseSchedulerNode] = []
-    i = 0
-    while i < len(nodes):
-        node = nodes[i]
-        gid = _loop_group_id(node)
-        if gid is None or len(gid) <= depth:
-            result.append(node)
-            i += 1
-            continue
-
-        outer_key = gid[depth]
-        # Every node in the run (regardless of path length) supplies the count
-        # for this depth via its loop_count list.  Read it from the first node
-        # and verify all others agree.
-        count = _loop_count(node, depth)
-        run = [node]
-        i += 1
-        while i < len(nodes):
-            next_gid = _loop_group_id(nodes[i])
-            if (
-                next_gid is None
-                or len(next_gid) <= depth
-                or next_gid[depth] != outer_key
-            ):
-                break
-            next_count = _loop_count(nodes[i], depth)
-            assert next_count == count, (
-                f"Loop group {outer_key} has inconsistent loop_count at depth "
-                f"{depth}: {count} vs {next_count}"
+    device_layout = layout.device_layout
+    if (
+        layout.dtype != torch.float32
+        or device_layout.device_dtype != DataFormats.IEEE_FP32
+    ):
+        raise Unsupported(
+            f"active_count buffer {name} is {layout.dtype} stored as "
+            f"{device_layout.device_dtype.name}; the device reads IEEE_FP32"
+        )
+    if int(loop.count) != source.max_value:
+        raise Unsupported(
+            f"active_count max {source.max_value} != the loop's {loop.count} trips"
+        )
+    arrangement = device_layout.element_arrangement
+    size = [int(s) for s in layout.size]
+    if arrangement == ElementArrangement.DL16_TO_FP32:
+        # In this padded scalar layout, logical lane zero is physical lane zero.
+        # Contiguity alone does not establish the count's device address.
+        expected_origin = SpyreTensorLayout(
+            [2, 1, 1, 32],
+            [0, 32, 0, 1],
+            DataFormats.IEEE_FP32,
+            {(0,): 1, (1, 3): 32, (2,): 1},
+            ElementArrangement.DL16_TO_FP32,
+        )
+        if (
+            size != [1, 32]
+            or [int(s) for s in layout.stride] != [32, 1]
+            or layout.offset != 0
+            or sympy.expand(source.index) != 0
+            or enclosing
+            or device_layout != expected_origin
+        ):
+            raise Unsupported(
+                f"active_count buffer {name} stored {arrangement.name} only "
+                "supports the padded [1, 32] origin scalar at zero offset "
+                "outside enclosing loops"
             )
-            run.append(nodes[i])
-            i += 1
+        loop.count_from_buffer = CountSource(
+            pool_offset=int(layout.allocation["hbm_pool"]),
+            max_value=source.max_value,
+        )
+        return
+    if arrangement != ElementArrangement.STANDARD:
+        raise Unsupported(
+            f"active_count buffer {name} is stored {arrangement.name}; "
+            "general count addressing requires STANDARD arrangement"
+        )
+    expected = SpyreTensorLayout(size, layout.dtype)
+    if device_layout != expected:
+        raise Unsupported(
+            f"active_count buffer {name} must use the default device layout "
+            f"({expected}) so element i sits at byte i x 4; got {device_layout}"
+        )
+    itemsize = layout.dtype.itemsize
+    per_stick = device_layout.elems_per_stick()
+    stride = [int(s) for s in layout.stride]
+    contiguous = stride[-1] == 1 and all(
+        stride[i] == stride[i + 1] * size[i + 1] for i in range(len(size) - 1)
+    )
+    if size[-1] != per_stick or not contiguous:
+        raise Unsupported(
+            f"active_count buffer {name} must hold one stick per row "
+            f"(contiguous, last dim {per_stick}), got size {size} stride {stride}"
+        )
+    index = sympy.expand(source.index)
+    loop_vars = [var for var in enclosing if var is not None]
+    stray = index.free_symbols - set(loop_vars)
+    if stray:
+        raise Unsupported(
+            f"active_count read {name}[{index}] depends on {sorted(map(str, stray))}, "
+            "not only on enclosing loop variables"
+        )
+    strides = []
+    for var in enclosing:
+        coeff = sympy.Integer(0) if var is None else index.coeff(var)
+        if not coeff.is_Integer:
+            raise Unsupported(f"active_count read {name}[{index}] is not affine")
+        strides.append(int(coeff) * itemsize)
+    const = index.subs({var: 0 for var in loop_vars})
+    if not const.is_Integer:
+        raise Unsupported(f"active_count read {name}[{index}] has no constant base")
+    element = int(const)
+    if element % per_stick or any(s % (per_stick * itemsize) for s in strides):
+        raise Unsupported(
+            f"active_count read {name}[{index}] is not at the start of a stick"
+        )
+    loop.count_from_buffer = CountSource(
+        pool_offset=int(layout.allocation["hbm_pool"]) + element * itemsize,
+        max_value=source.max_value,
+        outer_strides=tuple(strides) if any(strides) else (),
+    )
 
-        # Recursively wrap any deeper nesting within this run.
-        inner = _build_loop_group(run, depth + 1)
-        result.append(CountedLoopSchedulerNode.create(inner, count))
 
-    return result
+def resolve_count_sources(specs: list) -> None:
+    """Address every device-read loop count in ``specs`` (see
+    ``SpyreKernel.counted_loop``). Called once pooling has run."""
+    from .op_spec import LoopSpec
+
+    for spec in specs:
+        if isinstance(spec, LoopSpec):
+            if spec.pending_count_source is not None:
+                _resolve_count_source(spec, *spec.pending_count_source)
+                spec.pending_count_source = None
+            resolve_count_sources(spec.body)
 
 
-def build_loop_scheduler_nodes(
+def _lx_layout(name: str):
+    buffer = V.graph.try_get_buffer(name)
+    if buffer is None:
+        return None
+    # Fallback kernels can register dependency-only buffers whose NoneLayout
+    # intentionally has no tensor descriptor.  Such a buffer cannot be LX
+    # resident, and Buffer.get_layout() raises for it by contract.
+    if isinstance(getattr(buffer, "layout", None), NoneLayout):
+        return None
+    layout = buffer.get_layout()
+    if not isinstance(layout, FixedTiledLayout):
+        return None
+    if "lx" not in layout.allocation:
+        return None
+    return layout
+
+
+def _all_scheduler_nodes(
+    items: Sequence[BaseSchedulerNode],
+) -> Iterator[SchedulerNode]:
+    """Yield every leaf operation, including leaves inside counted loops."""
+
+    for item in items:
+        if isinstance(item, FusedSchedulerNode):
+            yield from _all_scheduler_nodes(item.get_nodes())
+        elif isinstance(item, SchedulerNode):
+            yield item
+
+
+def _touched_lx_names(node: SchedulerNode) -> list[str]:
+    """The LX buffers one operation reads or writes."""
+
+    return [
+        dep.name
+        for dep in (*node.read_writes.reads, *node.read_writes.writes)
+        if isinstance(dep, MemoryDep) and _lx_layout(dep.name) is not None
+    ]
+
+
+def prepare_spyre_kernels(
     nodes: list[BaseSchedulerNode],
 ) -> list[BaseSchedulerNode]:
-    """Pre-fusion pass: wrap loop-group SchedulerNodes into CountedLoopSchedulerNodes.
+    """Prepare every bundle's kernel once, while HBM fallback is still available.
 
-    Reads the ``loop_info`` (``CoarseTileInfo``) attribute stamped on
-    ir.Operation objects by the coarse-tiling IR pass.  Nodes without these attributes
-    are passed through unchanged.
-
-    loop_group_id is a tuple of ints encoding the nesting path, e.g.
-    (0,) for an outermost group, (0, 1) for a nested group inside group 0.
-    Nodes sharing the same outermost key are made contiguous by
-    ``_regroup_by_outer_loop_key`` before grouping, since Inductor's own
-    ``Scheduler.topological_sort_schedule`` (a DFS that runs twice before
-    this pass ever sees the node list) does not preserve the tiling pass's
-    intended contiguous ordering for mutually independent nodes.
-
-    Running before Inductor's fusion pass ensures CountedLoopSchedulerNodes are
-    visible to SuperDSCScheduling.can_fuse_vertical/horizontal (which return False),
-    so loop groups survive Inductor fusion intact.  spyre_fuse_nodes is separately
-    aware of CountedLoopSchedulerNodes: they are accumulated alongside plain
-    SchedulerNodes and may share a bundle with adjacent ops.
+    Planning has already chosen each LX buffer's physical ownership. This pass
+    does not choose it again: it runs the real operation handlers and the real
+    finalization over every bundle and keeps each successful kernel for
+    emission. An operation whose LX placement cannot be finalized demotes the
+    LX buffers it touches (a relayout member takes its whole connected group),
+    and every kernel that touched a demoted buffer is prepared again, until no
+    placement changes. Each retry removes at least one finite LX allocation.
     """
-    nodes = _regroup_by_outer_loop_key(nodes)
-    result = _build_loop_group(nodes, depth=0)
+    scheduler = V.graph.scheduler
+    bundles = [
+        node
+        for node in nodes
+        if isinstance(node, (FusedSchedulerNode, SchedulerNode))
+        and not (node.is_template() or node.is_extern() or node.is_foreach())
+        and isinstance(scheduler.get_backend(node.get_device()), SuperDSCScheduling)
+    ]
+    leaves = list(_all_scheduler_nodes(bundles))
 
-    # _regroup_by_outer_loop_key guarantees outermost runs are contiguous by
-    # construction; this is a defensive check, not the primary correctness
-    # mechanism.  A failure here would indicate a bug in that construction.
-    seen: dict[tuple, str] = {}
-    for node in result:
-        if isinstance(node, CountedLoopSchedulerNode):
-            gid = _loop_group_id(node.get_nodes()[0])
-            if gid is not None:
-                key = gid[0:1]
-                name = node.get_name()
-                if key in seen and seen[key] != name:
-                    raise RuntimeError(
-                        f"Loop group {key} is not contiguous in the scheduler node list "
-                        "after _regroup_by_outer_loop_key. This indicates a bug in that "
-                        "regrouping, not a data-flow issue in the tiling pass."
-                    )
-                seen[key] = name
+    def demote(name: str, reason: str) -> None:
+        # Scheduling supplies the final ownership verdict; the relayout layer
+        # owns the fallback for a whole connected group, and for a buffer with
+        # no registered copies that group is the buffer itself. A destination
+        # demoted after its group is already gone is cleared again, harmlessly.
+        plan = materialized_lx_relayout_for_destination(V.graph, name)
+        demote_lx_relayout_group(
+            V.graph, name if plan is None else plan.source_name, reason
+        )
 
-    return result
-
-
-def _lx_resident(node: SchedulerNode) -> bool:
-    """True if ``node``'s output buffer was pinned into LX by scratchpad planning."""
-    allocation = getattr(getattr(node.node, "layout", None), "allocation", None)
-    return allocation is not None and "lx" in allocation
-
-
-def align_lx_producer_loop_order(
-    nodes: list[BaseSchedulerNode],
-) -> list[BaseSchedulerNode]:
-    """Pre-fusion pass: match an LX buffer's producer loop order to its consumers'.
-
-    LX is per-core scratchpad, so every op touching an LX-resident buffer must
-    agree on which core owns which slice.  That mapping is *positional*:
-    ``core_to_slice_mapping`` hands out ``core_id`` strides in iteration-space
-    order, so a producer that walks the buffer in a different dim order than its
-    consumers read it gets a transposed core->slice assignment.  The split
-    factors still multiply to the same core count, so nothing downstream
-    complains -- each core simply reads the slice a different core wrote, and the
-    kernel silently returns another core's data.
-
-    Scratchpad planning creates the clone that pins a graph input into LX, and it
-    builds that clone in the buffer's natural dim order, which need not match how
-    the consumers read it.  Through PyTorch 2.12 Inductor's
-    ``loop_ordering_after_fusion`` happened to rewrite the clone into the
-    consumers' order, so the assignments lined up by accident.  As of 2.13 the
-    reorder is computed and then discarded (see
-    ``Scheduler._try_reorder_loops_for_candidates``), which exposed the
-    incoherence as wrong results for any two reductions sharing one LX-pinned
-    input.  Align the orders here so correctness does not rest on an Inductor
-    scoring heuristic.
-
-    Consumers of an LX buffer are already known to agree with each other -- a
-    disagreement is a core-division mismatch that keeps the buffer in HBM (see
-    ``get_ncores_for_buffers``) -- so matching the first consumer matches all.
-    """
-    producers: dict[str, SchedulerNode] = {}
-    for node in nodes:
-        if isinstance(node, SchedulerNode) and _lx_resident(node):
-            for dep in node.read_writes.writes:
-                if isinstance(dep, MemoryDep):
-                    producers[dep.name] = node
-
-    if not producers:
-        return nodes
-
-    # Keyed by producer, not by buffer: reordering a producer twice would leave
-    # it matching only whichever consumer came last.  A ComputedBuffer has a
-    # single output (multi-output ops carry no device_layout and never reach LX),
-    # so one alignment per producer covers every LX buffer it writes.
-    aligned: OrderedSet[str] = OrderedSet()
-    for node in nodes:
-        if not isinstance(node, SchedulerNode):
-            continue
-        for read in node.read_writes.reads:
-            if not isinstance(read, MemoryDep):
-                continue
-            producer = producers.get(read.name)
-            if producer is None or producer is node:
-                continue
-            if producer.get_name() in aligned:
-                continue
-            write = next(
-                (
-                    dep
-                    for dep in producer.read_writes.writes
-                    if isinstance(dep, MemoryDep) and dep.name == read.name
-                ),
-                None,
-            )
-            if write is None:
-                continue
-            # Reorders `producer`'s loops so its write dep matches `read`.
-            if producer.reorder_loops_by_dep_pair(write, read):
-                aligned.add(producer.get_name())
-                logger.debug(
-                    "align_lx_producer_loop_order: %s reordered to match %s's "
-                    "read of LX buffer %s",
-                    producer.get_name(),
-                    node.get_name(),
-                    read.name,
-                )
-
-    return nodes
-
-
-def demote_incoherent_lx_buffers(
-    nodes: list[BaseSchedulerNode],
-) -> list[BaseSchedulerNode]:
-    """Post-fusion pass: drop an LX buffer whose users disagree on core->slice.
-
-    LX planning runs before the Scheduler exists, so it reasons about each op's
-    *pre*-scheduler ranges. ``core_to_slice_mapping`` is positional -- it hands
-    ``core_id`` strides out in iteration-space order -- and Inductor's
-    ``loop_ordering_after_fusion`` may permute a fused op's ranges after planning
-    has already committed. When it permutes one user of an LX buffer and not
-    another, the two disagree about which core owns which slice: each core writes
-    one slice and reads back a different one. LX is per-core scratchpad with no
-    other copy, so the read is silently wrong (#2062).
-
-    Planning cannot see that permutation, so re-check here, where the ranges are
-    final, and demote any buffer whose users no longer agree. Clearing ``"lx"``
-    is all that is needed: this runs before ``hbm_pool_planning``, which claims
-    exactly the intermediates LX did not, so a demoted buffer lands in the HBM
-    intermediates segment on its way through.
-
-    Deliberately verification-only -- it never *adds* residency and never
-    rewrites a loop order, so it cannot perturb a graph whose users already
-    agree.
-
-    Complements :func:`align_lx_producer_loop_order`, which runs pre-fusion and
-    rewrites a producer's loop order to match its consumers'. That pass fixes the
-    incoherence it can reach; this one is the backstop for what it cannot -- a
-    disagreement introduced after it ran, or a view too irregular to represent --
-    where the only safe answer is to give up LX residency.
-    """
-    if not _spyre_config.lx_planning:
-        return nodes
-
-    # dep is needed per (node, buffer): a node reading and writing the same
-    # buffer contributes one entry per access, so an in-place op whose read and
-    # write views diverge is caught too.
-    users: dict[str, list[tuple[SchedulerNode, MemoryDep]]] = {}
-    lx_names: OrderedSet[str] = OrderedSet()
-    for node in nodes:
-        for inner in node.get_nodes():
-            if not isinstance(inner, SchedulerNode):
-                continue
-            if _lx_resident(inner):
-                for dep in inner.read_writes.writes:
-                    if isinstance(dep, MemoryDep):
-                        lx_names.add(dep.name)
-            rw = inner.read_writes
-            for dep in list(rw.reads) + list(rw.writes):
-                if isinstance(dep, MemoryDep):
-                    users.setdefault(dep.name, []).append((inner, dep))
-
-    for name in lx_names:
-        ref = None
-        culprit = None
-        for node, dep in users.get(name, []):
-            view, _, representable = per_core_view_scheduled(node, dep, name)
-            if not representable:
-                culprit = f"{node.get_name()} view unrepresentable"
+    # One attempt prepares every bundle in order. A rejected placement demotes
+    # the failing operation's LX buffers, the attempt's kernels and graph
+    # removals are dropped, and the next attempt starts over, so every kernel
+    # emission consumes was prepared against the final placement.
+    removed_at_entry = OrderedSet(V.graph.removed_buffers)
+    initial_lx_names = {name for node in leaves for name in _touched_lx_names(node)}
+    for _ in range(len(initial_lx_names) + 1):
+        kernels = []
+        for bundle in bundles:
+            backend = scheduler.get_backend(bundle.get_device())
+            kernel = SpyreKernel()
+            try:
+                backend.prepare_kernel(bundle, kernel)
+            except (Unsupported, ValueError) as exc:
+                # A rejected attempt leaves nothing behind: its kernels are
+                # dropped and the graph's removed-buffer set is restored.
+                V.graph.removed_buffers -= V.graph.removed_buffers - removed_at_entry
+                failed = kernel.failed_node
+                touched = [] if failed is None else _touched_lx_names(failed)
+                if failed is None or not touched:
+                    raise
+                reason = f"{failed.get_name()} LX ownership finalization failed: {exc}"
+                # This is a preservation check, not another placement search.
+                # Do not try subsets or keep a preferred writer: all LX buffers
+                # touched by the failed operation fall back together.
+                for touched_name in touched:
+                    demote(touched_name, reason)
                 break
-            if ref is None:
-                ref = view
-            elif view != ref:
-                culprit = f"{node.get_name()} disagrees: {view} != {ref}"
-                break
-        if culprit is None:
-            continue
-        buf = V.graph.try_get_buffer(name)
-        layout = getattr(buf, "layout", None)
-        allocation = getattr(layout, "allocation", None)
-        if allocation is not None:
-            allocation.pop("lx", None)
-        logger.info("demoted %s out of LX: %s", name, culprit)
-
-    return nodes
+            kernels.append((bundle, kernel))
+        else:
+            for bundle, kernel in kernels:
+                setattr(bundle, "prepared_kernel", kernel)
+            return nodes
+    raise RuntimeError(
+        "LX ownership finalization did not reach its monotone demotion fixed point"
+    )
 
 
 class SuperDSCScheduling(BaseScheduling):
+    """Inductor scheduling backend for Spyre.
+
+    Inductor's own node-pairwise fusion (`can_fuse_vertical`/
+    `can_fuse_horizontal` below) is permanently disabled, not merely
+    unimplemented. Spyre does its own op-to-kernel grouping in a later,
+    separate stage: `spyre_fuse_nodes` in `fusion.py` bundles
+    `BaseSchedulerNode`s into `SuperDSCBundle`s, and each bundle maps
+    one-to-one to a `SpyreKernel` device launch. See
+    `docs/source/compiler/inductor_frontend.md` for the full pipeline.
+    """
+
     def group_fn(self, sizes):
         """
         Process the iteration sizes in case a transformation needs to be applied.
@@ -502,18 +377,20 @@ class SuperDSCScheduling(BaseScheduling):
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
         """
-        Check whether node1 and node2 can be vertically fused or not.
+        Always False: Inductor-level fusion is disabled by design. Spyre's
+        real op-to-kernel grouping happens later, in `spyre_fuse_nodes`
+        (see the class docstring above).
         """
-        # TODO: Revisit this as part of https://github.com/torch-spyre/torch-spyre/issues/826
         return False
 
     def can_fuse_horizontal(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
         """
-        Check whether node1 and node2 can be horizontally fused or not.
+        Always False: Inductor-level fusion is disabled by design. Spyre's
+        real op-to-kernel grouping happens later, in `spyre_fuse_nodes`
+        (see the class docstring above).
         """
-        # TODO: Revisit this as part of https://github.com/torch-spyre/torch-spyre/issues/826
         return False
 
     def generate_node_schedule(self, nodes: Sequence[BaseSchedulerNode]):
@@ -556,66 +433,88 @@ class SuperDSCScheduling(BaseScheduling):
                 restores.append(emit)
         return restores
 
+    def _live_nodes(self, node: BaseSchedulerNode) -> list[BaseSchedulerNode]:
+        """The members of ``node`` that scheduling has not removed."""
+
+        removed = getattr(self.scheduler, "removed_ops", ())
+        return [n for n in node.get_nodes() if n.get_name() not in removed]
+
+    def prepare_kernel(
+        self, node: BaseSchedulerNode, kernel: SpyreKernel
+    ) -> SpyreKernel:
+        """Run the real handlers over one bundle into ``kernel``.
+
+        Each operation is finished as it is constructed. On failure
+        ``kernel.failed_node`` names the operation whose description could not
+        be finalized; the kernel itself is not usable afterwards.
+        """
+        nodes = self._live_nodes(node)
+        # Before any spec is built, which is what this method goes on to do:
+        # create_tensor_arg reads this to decide whether a buffer is kernel-local.
+        # _codegen_into_kernel may reach further inner nodes, so the set can be a
+        # subset -- which errs towards declining.
+        kernel.fused_node_names = OrderedSet(n.get_name() for n in nodes)
+        kernel.local_read_contract_factory = lambda name, consumer: (
+            local_lx_emission_contract(V.graph, name, consumer)
+        )
+        is_loop = isinstance(node, CountedLoopSchedulerNode)
+        if is_loop:
+            SuperDSCScheduling._enter_loop(node, kernel)
+        with kernel:
+            self._codegen_into_kernel(nodes, kernel)
+        if is_loop:
+            kernel.wrap_op_specs_in_loop(
+                node.loop_count, **SuperDSCScheduling._leave_loop(node, kernel)
+            )
+        kernel.check_op_specs()
+        return kernel
+
+    @staticmethod
+    def _enter_loop(node: CountedLoopSchedulerNode, kernel: SpyreKernel) -> None:
+        """Push ``node``'s induction variable on the kernel's loop stack."""
+        loop_node = getattr(node, "loop_node", None)
+        stack = kernel.__dict__.setdefault("_loop_inductions", [])
+        stack.append(getattr(loop_node, "induction", None))
+
+    @staticmethod
+    def _leave_loop(node: CountedLoopSchedulerNode, kernel: SpyreKernel) -> dict:
+        """Pop it. Returns ``counted_loop``'s device-count arguments: the
+        ``LoopNode``'s ``count_source`` and the inductions of the loops still
+        around it in this kernel."""
+        stack = kernel.__dict__["_loop_inductions"]
+        stack.pop()
+        loop_node = getattr(node, "loop_node", None)
+        return {
+            "source": getattr(loop_node, "count_source", None),
+            "enclosing": tuple(stack),
+        }
+
     def codegen_node(
         self, node: Union[FusedSchedulerNode, SchedulerNode, CountedLoopSchedulerNode]
     ) -> None:
-        """
-        Generate a kernel given a list of pre-fused nodes.
-        """
-        if isinstance(node, CountedLoopSchedulerNode):
-            self._codegen_counted_loop(node)
-            return
+        """Emit one bundle from its prepared kernel.
 
+        Preparation ran before HBM pooling; only what pooling decided afterwards
+        is bound here: the pool size, the argument list and the HBM addresses.
+        """
         assert self.scheduler
-        nodes = [
-            n
-            for n in node.get_nodes()
-            if n.get_name() not in self.scheduler.removed_ops
-        ]
+        nodes = self._live_nodes(node)
         if len(nodes) == 0:
             return
+        name = node.get_name()
+        leaf_names = {leaf.get_name() for leaf in _all_scheduler_nodes(nodes)}
+        kernel: SpyreKernel | None = getattr(node, "prepared_kernel", None)
+        if kernel is None:
+            if any(_touched_lx_names(leaf) for leaf in _all_scheduler_nodes(nodes)):
+                raise RuntimeError(f"{name} reached codegen without a prepared kernel")
+            kernel = self.prepare_kernel(node, SpyreKernel())
+        elif {leaf.get_name() for leaf in kernel.scheduled_nodes} != leaf_names:
+            raise RuntimeError(f"{name} changed after its kernel was prepared")
+        all_schedule_nodes = kernel.scheduled_nodes
 
-        kernel = SpyreKernel()
-        all_schedule_nodes: list[SchedulerNode] = []
-        with kernel:
-            self._codegen_into_kernel(nodes, kernel, all_schedule_nodes)
-
-        with V.set_kernel_handler(kernel):
-            src_code = kernel.codegen_kernel()
-        kernel_name = self.define_kernel(src_code, all_schedule_nodes, kernel)
-        kernel.kernel_name = kernel_name
-        kernel.code_hash = code_hash(src_code)
-
-        with V.set_kernel_handler(kernel):
-            for snode in all_schedule_nodes:
-                snode.mark_run()
-
-        self.codegen_comment(all_schedule_nodes, kernel_name)
-        kernel.call_kernel(kernel.kernel_name)
-        kernel.emit_layout_restores(self._collect_layout_restores(all_schedule_nodes))
-
-        V.graph.removed_buffers |= kernel.removed_buffers
-        V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
-
-        self.free_buffers_in_scheduler()
-
-    def _codegen_counted_loop(self, node: CountedLoopSchedulerNode) -> None:
-        """Generate a kernel for a counted loop group."""
-        assert self.scheduler
-        inner_nodes = [
-            n
-            for n in node.get_nodes()
-            if n.get_name() not in self.scheduler.removed_ops
-        ]
-        if len(inner_nodes) == 0:
-            return
-
-        kernel = SpyreKernel()
-        all_schedule_nodes: list[SchedulerNode] = []
-        with kernel:
-            self._codegen_into_kernel(inner_nodes, kernel, all_schedule_nodes)
-
-        kernel.wrap_op_specs_in_loop(node.loop_count)
+        kernel.pool_size = getattr(V.graph, "hbm_pool_sizes", {}).get(name, 0)
+        # Pooling has placed every buffer: a device-read count can now be addressed.
+        resolve_count_sources(kernel.op_specs)
 
         with V.set_kernel_handler(kernel):
             src_code = kernel.codegen_kernel()
@@ -635,52 +534,58 @@ class SuperDSCScheduling(BaseScheduling):
         V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
 
         self.free_buffers_in_scheduler()
+
+    def _codegen_leaf(self, snode: SchedulerNode, kernel: SpyreKernel) -> None:
+        """Run one operation's body through the kernel's handlers."""
+
+        symbols = list(iteration_space(snode))
+        n_iter = len(snode._body.iter_vars)
+        if isinstance(snode.node.data, Scan):
+            # The scan symbol is the reduction-style group. ``find_scan_var``
+            # finds it from the host coordinates; move it out of the pointwise
+            # group so the body sees (pointwise, [scan]). The pointwise loops keep
+            # the write dep's order, which is how Inductor pairs them with
+            # ``body.iter_vars``.
+            scan_sym = find_scan_var(snode.node, snode.read_writes)  # type: ignore[arg-type]
+            pointwise = [sym for sym in symbols if sym != scan_sym]
+            if len(pointwise) != n_iter:
+                raise Unsupported(
+                    f"{snode.get_name()} (scan): {len(pointwise)} pointwise symbols "
+                    f"for {n_iter} body iter vars"
+                )
+            index_vars = [pointwise, [scan_sym]]
+        else:
+            index_vars = [symbols[:n_iter], symbols[n_iter:]]
+        kernel.scheduled_nodes.append(snode)
+        try:
+            snode.codegen(index_vars)
+        except (Unsupported, ValueError):
+            kernel.failed_node = snode
+            raise
 
     def _codegen_loop_body(
-        self,
-        node: CountedLoopSchedulerNode,
-        kernel: SpyreKernel,
-        all_schedule_nodes: list[SchedulerNode],
-        depth: int = 1,
+        self, node: CountedLoopSchedulerNode, kernel: SpyreKernel
     ) -> None:
         """Codegen the body of a nested CountedLoopSchedulerNode into an existing kernel.
 
         The inner ops are added to the kernel's op_specs list, then wrapped
-        in a LoopSpec for the inner loop count.  Called from
-        _codegen_counted_loop to handle nesting without creating a separate kernel.
+        in a LoopSpec for the inner loop count, so nesting needs no separate
+        kernel.
         """
-        assert self.scheduler
-        inner_nodes = [
-            n
-            for n in node.get_nodes()
-            if n.get_name() not in self.scheduler.removed_ops
-        ]
         body_start = len(kernel.op_specs)
-        for inner in inner_nodes:
-            if isinstance(inner, CountedLoopSchedulerNode):
-                self._codegen_loop_body(inner, kernel, all_schedule_nodes, depth + 1)
-            else:
-                sched = self.generate_node_schedule([inner])
-                all_schedule_nodes.extend(sched)
-                for snode in sched:
-                    var_ranges = iteration_space(snode)
-                    vs = list(var_ranges.keys())
-                    index_vars = [
-                        vs[: len(snode._body.iter_vars)],
-                        vs[len(snode._body.iter_vars) :],
-                    ]
-                    snode.codegen(index_vars)
-
+        SuperDSCScheduling._enter_loop(node, kernel)
+        self._codegen_into_kernel(self._live_nodes(node), kernel)
         # Wrap only the newly-added op_specs entries in this inner LoopSpec.
         body = kernel.op_specs[body_start:]
         kernel.op_specs = kernel.op_specs[:body_start]
-        kernel.op_specs.append(LoopSpec(count=node.loop_count, body=body))
+        kernel.op_specs.append(
+            SpyreKernel.counted_loop(
+                node.loop_count, body, **SuperDSCScheduling._leave_loop(node, kernel)
+            )
+        )
 
     def _codegen_into_kernel(
-        self,
-        nodes: list[BaseSchedulerNode],
-        kernel: SpyreKernel,
-        all_schedule_nodes: list[SchedulerNode],
+        self, nodes: list[BaseSchedulerNode], kernel: SpyreKernel
     ) -> None:
         """Codegen a sequence of nodes into an existing kernel in order.
 
@@ -690,18 +595,10 @@ class SuperDSCScheduling(BaseScheduling):
         """
         for node in nodes:
             if isinstance(node, CountedLoopSchedulerNode):
-                self._codegen_loop_body(node, kernel, all_schedule_nodes)
+                self._codegen_loop_body(node, kernel)
             else:
-                sched = self.generate_node_schedule([node])
-                all_schedule_nodes.extend(sched)
-                for snode in sched:
-                    var_ranges = iteration_space(snode)
-                    vs = list(var_ranges.keys())
-                    index_vars = [
-                        vs[: len(snode._body.iter_vars)],
-                        vs[len(snode._body.iter_vars) :],
-                    ]
-                    snode.codegen(index_vars)
+                for snode in self.generate_node_schedule([node]):
+                    self._codegen_leaf(snode, kernel)
 
     def define_kernel(self, src_code, node_schedule, kernel):
         """
@@ -712,13 +609,31 @@ class SuperDSCScheduling(BaseScheduling):
             kernel_name = wrapper.src_to_kernel[src_code]
         else:
             fused_name = get_fused_kernel_name(node_schedule, "original_aten")
-            kernel_name = "_".join(["sdsc", fused_name, wrapper.next_kernel_suffix()])
+            method = "ktir" if _spyre_config.ktir_emitter else "sdsc"
+            kernel_name = "_".join([method, fused_name, wrapper.next_kernel_suffix()])
             wrapper.src_to_kernel[src_code] = kernel_name
             buf = IndentedBuffer()
-            buf.writeline(f"async_compile.sdsc('{kernel_name}',")
+            buf.writeline(f"async_compile.{method}('{kernel_name}',")
             with buf.indent():
                 buf.splice(f"{src_code}")
-            buf.writeline(")")
+            if method == "sdsc":
+                from torch_spyre.execution.kernel_cache import precompute_kernel_key
+
+                # pool_size is passed only for a pooled kernel (sdsc's default
+                # 0 otherwise); the precomputed key hashes the value passed.
+                tail = ""
+                pool_size = 0
+                if kernel._kernel_uses_hbm_pool():
+                    pool_size = kernel.pool_size
+                    tail = f", pool_size={pool_size}"
+                # Emitted whatever config.precomputed_kernel_key says: the
+                # switch is read by sdsc() at call time, not here.
+                precomputed_key = precompute_kernel_key(
+                    src_code, kernel_name, pool_size
+                )
+                buf.writeline(f"{tail}, precomputed_key={precomputed_key!r})")
+            else:
+                buf.writeline(")")
             origins, detailed_origins = get_kernel_metadata(node_schedule, wrapper)
             metadata_comment = f"{origins}\n{detailed_origins}"
             wrapper.define_kernel(kernel_name, buf.getvalue(), metadata_comment)

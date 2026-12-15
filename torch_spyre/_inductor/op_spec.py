@@ -15,12 +15,23 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import dataclasses
+import functools
+import math
+import threading
 from typing import Any, Literal, Sequence
 
-from sympy import Symbol, Expr, Function
+from sympy import Symbol, Expr, Function, Integer, sympify
+from sympy.core.parameters import global_parameters
 from torch_spyre._C import DataFormats, ElementArrangement
 import torch
+from torch_spyre import _C
+
+from .constants import IDENTITY_OP
+
+
+LX_RELAYOUT_INFO_KEY = "lx_relayout_certified"
 
 
 class IndirectAccess(Function):
@@ -35,6 +46,36 @@ class IndirectAccess(Function):
     @classmethod
     def eval(cls, name):  # noqa: ARG003
         return None  # keep unevaluated
+
+
+# Bounded so that a long-lived process compiling many shapes cannot grow it
+# without limit; a Granite 3.3 8B start parses about 105 distinct strings.
+@functools.lru_cache(maxsize=4096)
+def _cached_sympify(text: str, flags: tuple[bool, bool, bool]) -> Any:
+    # ``flags`` only keys the cache: sympify reads the same global parameters
+    # (evaluate, distribute, exp_is_pow), and each one changes its result.
+    return sympify(text)
+
+
+def wrapper_sympify(a: Any, *args: Any, **kwargs: Any) -> Any:
+    """``sympify`` as imported by generated Spyre wrapper modules.
+
+    The wrapper emits ``sympify('<expr>')`` for every index expression, and each
+    load of a cached wrapper module re-parses those strings. A plain ``str``
+    argument is parsed once per process and the parsed expression is shared;
+    sympy expressions are immutable, so sharing them is safe. Anything else
+    goes straight to ``sympy.sympify``.
+    """
+    if not args and not kwargs and type(a) is str:
+        return _cached_sympify(
+            a,
+            (
+                global_parameters.evaluate,
+                global_parameters.distribute,
+                global_parameters.exp_is_pow,
+            ),
+        )
+    return sympify(a, *args, **kwargs)
 
 
 # --- Source-to-kernel provenance schema -------------------------------------
@@ -134,6 +175,99 @@ class DebugHandle:
         }
 
 
+@dataclasses.dataclass(frozen=True)
+class TensorWorkDivision:
+    """Tensor ownership expressed in operation-loop symbols.
+
+    Both mappings have the same symbol keys. ``work_slices`` gives each loop's
+    split count and ``core_id_to_work_slice`` maps the free symbol ``core_id``
+    to that loop's owned slice. ``num_cores`` is the physical domain of that
+    mapping; it can exceed the logical slice count for replicated ownership.
+    """
+
+    work_slices: dict[Symbol, int]
+    core_id_to_work_slice: dict[Symbol, Expr]
+    num_cores: int | None = None
+
+    @property
+    def physical_core_count(self) -> int:
+        """Physical core domain over which the owner expressions are defined."""
+
+        return (
+            self.num_cores
+            if self.num_cores is not None
+            else math.prod(int(split) for split in self.work_slices.values())
+        )
+
+    def same_ownership(self, other: object) -> bool:
+        """Whether both values assign every physical core the same slice.
+
+        Structural equality remains the dataclass value-syntax comparison.
+        Ownership decisions use this evaluated comparison instead, so equivalent
+        SymPy spellings compare equal. Unsplit dimensions do not describe
+        ownership and are ignored.
+        """
+
+        if not isinstance(other, TensorWorkDivision):
+            return False
+        key = self.ownership_key
+        return key is not None and key == other.ownership_key
+
+    @functools.cached_property
+    def ownership_key(self) -> "tuple | None":
+        """This division's :func:`~.core_mapping.ownership_key`, computed once.
+
+        Cached on the instance, so ``work_slices`` and ``core_id_to_work_slice``
+        must not be changed after the first ownership comparison.
+        """
+        # core_mapping imports this module's TensorWorkDivision.
+        from .core_mapping import ownership_key
+
+        return ownership_key(
+            self.work_slices, self.core_id_to_work_slice, self.physical_core_count
+        )
+
+    def remap_symbols(self, symbol_mapping: dict[Symbol, Symbol]) -> TensorWorkDivision:
+        """Return this ownership expressed in remapped loop symbols."""
+
+        return TensorWorkDivision(
+            {
+                symbol_mapping.get(dim, dim): split
+                for dim, split in self.work_slices.items()
+            },
+            {
+                symbol_mapping.get(dim, dim): sympify(slot).xreplace(symbol_mapping)
+                for dim, slot in self.core_id_to_work_slice.items()
+            },
+            num_cores=self.num_cores,
+        )
+
+    def to_core_slices(self, num_cores: int) -> dict[str, dict[str, int]]:
+        """Expand symbolic ownership into DeepTools' per-core slice map."""
+
+        if num_cores <= 0:
+            raise ValueError(f"physical core count must be positive, got {num_cores}")
+        core_id = Symbol("core_id")
+        result = {}
+        for core in range(num_cores):
+            slots = {}
+            for dim, expression in self.core_id_to_work_slice.items():
+                value = sympify(expression).xreplace({core_id: Integer(core)})
+                if value.free_symbols or value.is_integer is not True:
+                    raise ValueError(
+                        f"core {core} owns non-integral {dim} slot {value}"
+                    )
+                slot = int(value)
+                split = self.work_slices[dim]
+                if not 0 <= slot < split:
+                    raise ValueError(
+                        f"core {core} owns invalid {dim} slot {slot} for split {split}"
+                    )
+                slots[str(dim)] = slot
+            result[str(core)] = slots
+        return result
+
+
 @dataclasses.dataclass
 class TensorArg:
     """
@@ -146,6 +280,9 @@ class TensorArg:
         device_size: The device size (as per SpyreTensorLayout) of the Tensor
         device_coordinates: The sympy Exprs that describe how elements in the Tensor are accessed.
                 Free variables in device_coordinates refer to entries in the OpSpec's iteration_space.
+        stride_map: The ``stride_map`` of the SpyreTensorLayout the coordinates were
+                derived from: each device dim's host stride, 0 for a dim holding no
+                host elements.  ``None`` when the arg was not built from a layout.
         allocation: dict tagging where this Tensor's data lives. Mirrors
                 layout.allocation and carries exactly one of three
                 mutually-exclusive keys:
@@ -159,12 +296,44 @@ class TensorArg:
                   docs/source/compiler/hbm_pool_planning.md.
         device_tile_advance_expr: This arg's own device-*element*-offset sympy.Expr for one
             unit step of each tiled Inductor iteration symbol (d0, d1, ...), built by
-            SpyreKernel._general_tile_advance from CoarseTileInfo.tiled_dims_per_read /
-            output_tiled_dims's per-level (dim, extent) decisions: one term per nesting
-            level, substituted with that level's own minted symbol, reprojected to
+            SpyreKernel._index_tile_advance from the coefficient of each loop's
+            variable in the access's index: one term per nesting level, in that
+            level's own symbol, reprojected to
             device-element space via views.tiling_expr_to_device_expr, and summed into a
             single combined Expr. This is the sole tile-advance mechanism. ``None`` for
-            ops without loop_info/coarse tiling.
+            ops in no counted loop.
+        work_division: Optional tensor-specific ownership used when it differs
+            from the operation's work division.
+        kernel_local: True when nothing outside the kernel that produced this
+            buffer reads it. The KTIR plan-time fuser deletes a producer op only
+            for such a buffer; only the scheduler can see a buffer's users, so
+            it is filled there and defaults to False.
+        replicated_scalar: True when EVERY element of this buffer's device
+            allocation holds the same value, so a reader may take any element
+            and get the scalar. Only a producer knows this, which is why it
+            travels here rather than being inferred: a degenerate buffer's
+            shape does not say it -- a full reduction to a 0-dim tensor has the
+            same one-stick, all-constant-coordinate description and holds the
+            answer at lane 0 only, with partial sums in the other lanes.
+            Set for ``spyre.constant`` buffers, whose whole stick is covered by
+            one MEMORY_FILL (``spyre_constant_tensor`` -> ``spyre_fill_tensor``),
+            and False everywhere else. The KTIR emitter reads it to widen a
+            scalar operand's read to its whole stick; see ``_reads_every_lane``.
+        non_unified_shard_bytes: Device bytes of one shard when the tensor is
+            sharded storage (core c reads or writes only chunk c, through its
+            own start address, ``nonUnifiedAllocInHBM_``; see sharded_hbm.py);
+            0 for ordinary storage. Checked against the real tensor at launch.
+        non_unified_shard_dim: The iteration-space symbol of the shard dim of
+            this tensor's sharding, when the tensor is sharded storage; None
+            otherwise. The sharded planner pins the work split on the shard
+            dim, and the codegen guard (``verify_non_unified_split``) checks
+            the committed split against this symbol, so a later pass that
+            re-divides the op on any other dim is rejected. Derived from the
+            tensor's placement against the same iteration space the SDSC is
+            emitted from (Inductor mints fresh index symbols per trace, so a
+            symbol captured at planning time can be renamed by scheduling);
+            the SDSC layer maps it to the emitted dim label alongside every
+            other symbol.
     """
 
     is_input: bool
@@ -172,12 +341,39 @@ class TensorArg:
     device_dtype: DataFormats
     device_size: list[int]
     device_coordinates: list[Expr]
-    allocation: Any
+    allocation: dict[str, Any]
     name: str | None = None
     device_tile_advance_expr: Expr | None = None
     element_arrangement: ElementArrangement = dataclasses.field(
         default_factory=lambda: ElementArrangement.STANDARD
     )
+    work_division: TensorWorkDivision | None = None
+    kernel_local: bool = False
+    replicated_scalar: bool = False
+    non_unified_shard_bytes: int = 0
+    non_unified_shard_dim: Symbol | None = None
+    stride_map: list[int] | None = None
+
+
+def is_lx_relayout_identity(
+    op: str,
+    args: Sequence[TensorArg],
+    op_info: dict[str, Any] | None = None,
+) -> bool:
+    """A planner-certified LX identity moving between different owners."""
+
+    if not op_info or not op_info.get(LX_RELAYOUT_INFO_KEY):
+        return False
+    if op != IDENTITY_OP or len(args) != 2:
+        raise ValueError("certified LX relayout must be a two-argument identity")
+    source, destination = args
+    if "lx" not in source.allocation or "lx" not in destination.allocation:
+        raise ValueError("certified LX relayout lost an LX allocation")
+    if source.work_division is None or destination.work_division is None:
+        raise ValueError("certified LX relayout lost a tensor work division")
+    if source.work_division.same_ownership(destination.work_division):
+        raise ValueError("certified LX relayout ownership collapsed")
+    return True
 
 
 @dataclasses.dataclass
@@ -189,6 +385,9 @@ class OpSpec:
         op: The name of the operation.
         is_reduction: Is the operation a reduction?
         iteration_space: The iteration space of the operation. The values are tuples of (range, work_division).
+        core_id_to_work_slice: The final core assignment derived from the
+            aligned iteration space. Codegen serializes this mapping but does
+            not choose or reconstruct it.
         args: The input and output arguments to the operation.
         op_info: A dictionary of auxiliary information whose content is operation-specific.
         tiled_symbols: Per-loop-level iteration-space symbols, innermost first.
@@ -206,7 +405,7 @@ class OpSpec:
             outermost-first and builds per-level affine.apply stride maps, mapping
             each level's strides to the correct loop variable by explicit index.
         tiled_symbol_trip_counts: Maps each symbol appearing in tiled_symbols
-            to its own nesting level's trip count (CoarseTileInfo.loop_count
+            to its own nesting level's trip count (LoopMember.loop_count
             for that level). Used by SDSC codegen to compute each tiled
             tensor's full pre-tiling extent as
             (per-unit-step device element advance) * trip_count, without
@@ -223,13 +422,8 @@ class OpSpec:
     args: Sequence[TensorArg]
     op_info: dict[str, Any]
     tiled_symbols: list[list[Symbol]] = dataclasses.field(default_factory=list)
+    core_id_to_work_slice: dict[Symbol, Expr] | None = None
     tiled_symbol_trip_counts: dict[Symbol, int] = dataclasses.field(
-        default_factory=dict
-    )
-    # Maps PyTorch symbol name (e.g. 's97') -> (max, granularity) bounds.
-    # Populated by compute_symbolic_bounds during
-    # create_op_spec; empty for concrete dims.
-    symbolic_dim_bounds: dict[str, tuple[int, int]] = dataclasses.field(
         default_factory=dict
     )
     # Full logical output ranges of the write/reduction node (NCHW for pools),
@@ -239,11 +433,74 @@ class OpSpec:
     # node exposes no data.ranges.
     node_output_ranges: tuple[Expr, ...] | None = None
     debug_handle: DebugHandle | None = None
+    # Producer cores holding finished reduction values. Other producer cores
+    # must not be exposed as holders to the ordinary LX copy machinery.
+    completed_producer_cores: tuple[int, ...] = ()
+
+
+# --- Module-level constant tensor cache --------------------------------------
+#
+# LRU cache for Spyre constant tensors to avoid redundant tensor creation across
+# multiple forward passes. Uses OrderedDict for least-recently-used eviction
+# with a maximum size limit to bound memory usage.
+#
+# Thread-safe for concurrent inference workloads.
+#
+_CACHE_MAX_SIZE = 1000  # Maximum number of cached constants (~128KB)
+_CONSTANT_TENSOR_CACHE: OrderedDict[tuple, torch.Tensor] = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+
+
+def clear_constant_tensor_cache():
+    """Clear the constant tensor cache.
+
+    Should be called when:
+    - Running torch.compiler.reset() to ensure test isolation
+    - Manually reclaiming device memory
+    - Starting a new inference session with different constants
+
+    Example:
+        >>> torch.compiler.reset()
+        >>> clear_constant_tensor_cache()  # Clear Spyre constants
+    """
+    _CONSTANT_TENSOR_CACHE.clear()
 
 
 @dataclasses.dataclass
 class UnimplementedOp:
     op: str
+
+
+@dataclasses.dataclass(frozen=True)
+class CountSource:
+    """Where a loop reads its trip count from device memory at run time.
+
+    The count stays in device memory, so the host never needs to see it. It is
+    an FP32 value holding a whole number of trips. Only a count stored in the
+    bundle's pool is supported for now, as the first value of a stick, typically
+    written by an earlier op in the same bundle. The code that builds a
+    CountSource checks that stick alignment from the count buffer's layout.
+
+    Plain integers only, so the record survives the generated-code round trip.
+
+    Attributes:
+        pool_offset: Byte offset of the count in the bundle's pool.
+        max_value: Largest count that can be read. The loop is planned for this
+            many trips, so it equals the owning ``LoopSpec.count``.
+        granularity: A number the count is always a multiple of.
+        outer_strides: Bytes the count moves per trip of each enclosing loop,
+            outermost first, one per enclosing loop. Empty reads one count for
+            every trip (as in decode). Prefill's expert loop over its tile loop
+            is ``(128,)``: one stick per expert, ``pool_offset + 128 * e``.
+            Under a chunk loop as well, ``(E * 128, 128)`` reads chunk b,
+            expert e at ``pool_offset + E*128 * b + 128 * e``. A 0 keeps the
+            count fixed across that loop.
+    """
+
+    pool_offset: int
+    max_value: int
+    granularity: int = 1
+    outer_strides: tuple[int, ...] = ()
 
 
 @dataclasses.dataclass
@@ -254,6 +511,26 @@ class LoopSpec:
         count: Trip count of the loop. May be a symbolic shape expression.
         body: The operations to execute each iteration. Each element may be
             an OpSpec, UnimplementedOp, or a nested LoopSpec.
+        count_symbol_bounds: For a symbolic ``count``, the ``(max_value,
+            tile_size)`` of each symbol in it, keyed by name. Resolved by the
+            scheduler while the ShapeEnv exists and carried from there, because
+            codegen also runs in a reload phase where it is gone. Empty for a
+            concrete count.
+        count_symbol_sources: For a symbolic ``count``, the ``(arg_index,
+            dim_index)`` each symbol's value is read from at launch, keyed by
+            name. Resolved during kernel codegen, where the launch argument
+            ordering is still live. A symbol that cannot be placed is left out,
+            and bundle generation then refuses to declare a parameter for it.
+        count_from_buffer: When set, the loop runs as many trips as a count
+            read from device memory right before the loop starts. ``count``
+            then stays the static maximum, so every pass that reads it is
+            unchanged. None for every other loop.
+        pending_count_source: Compile time only. The ``(LoopCountSource,
+            enclosing induction variables)`` pair ``SpyreKernel.counted_loop``
+            records before pooling has placed the count buffer;
+            ``scheduler.resolve_count_sources`` turns it into
+            ``count_from_buffer`` and clears it. Always None in a finished
+            kernel: codegen refuses a loop that still has one.
 
     Each OpSpec in the body carries its own ``tiled_symbols`` list identifying
     which of its iteration-space symbols are tiled by the loop that directly
@@ -266,10 +543,215 @@ class LoopSpec:
     # list[OpSpec | UnimplementedOp | LoopSpec], typed as Any to accommodate
     # the two distinct UnimplementedOp types (op_spec vs spyre_kernel).
     body: list[Any]
+    count_symbol_bounds: dict[str, tuple[int, int]] = dataclasses.field(
+        default_factory=dict
+    )
+    count_symbol_sources: dict[str, tuple[int, int]] = dataclasses.field(
+        default_factory=dict
+    )
+    count_from_buffer: CountSource | None = None
+    pending_count_source: tuple | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
+
+
+def walk_loop_specs(specs):
+    """Every LoopSpec in a spec tree, outer before inner.
+
+    Lives here rather than in either consumer because kernel codegen and bundle
+    generation both walk the same tree for the same reason, and a second copy is
+    a second thing to keep in step.
+    """
+    for spec in specs:
+        if isinstance(spec, LoopSpec):
+            yield spec
+            yield from walk_loop_specs(spec.body)
 
 
 def spyre_constant_tensor(const_val, device, dtype=torch.float16):
-    return torch.tensor(const_val, dtype=dtype).to(device)
+    """Create or retrieve a cached constant tensor for Spyre device.
+
+    Uses module-level LRU cache that persists across forward passes with a
+    maximum size limit (default: 1000 entries, ~128KB). Least-recently-used
+    entries are automatically evicted when the cache exceeds the limit.
+
+    For test isolation, call clear_constant_tensor_cache() after
+    torch.compiler.reset().
+
+    WARNING: Returns a shared tensor that MUST NEVER be mutated in-place.
+
+    The returned tensor is reused across multiple calls with matching
+    (value, device, dtype). In-place mutation would corrupt all callers.
+
+    Inductor enforces immutability via:
+      - SpyreConstantFallback's buffer in V.graph.never_reuse_buffers, so no
+        later buffer or kernel output takes its storage
+      - SpyreConstantFallback.get_mutation_names() == []
+      - SpyreConstantFallback.should_allocate() == False, so Inductor never
+        allocates a buffer of its own for the cached tensor
+
+    Any pass that modifies this contract MUST update this function.
+
+    Args:
+        const_val: Scalar constant value
+        device: Target device (e.g., "spyre", "cpu", or torch.device(...))
+        dtype: Data type (default: torch.float16)
+
+    Returns:
+        Immutable constant tensor (DO NOT MUTATE)
+
+    Note:
+        For non-Spyre devices (e.g., CPU), uses standard torch.tensor path
+        without caching as these tensors are cheap to create.
+
+        float(const_val) makes NaN values always miss the cache because
+        float('nan') != float('nan'). This is intentional - it falls back to
+        creating a fresh tensor for each NaN request rather than attempting
+        cache matching.
+    """
+    # Normalize device to torch.device object if string is passed
+    if isinstance(device, str):
+        device = torch.device(device)
+
+    # For non-Spyre devices (e.g., CPU), use standard PyTorch path without caching
+    if device.type != "spyre":
+        return torch.tensor(const_val, dtype=dtype).to(device)
+
+    # Create cache key with normalized device (device.type, device.index)
+    device_key = (device.type, device.index)
+    cache_key = (float(const_val), device_key, dtype)
+
+    # Thread-safe cache lookup and insertion with LRU eviction
+    with _CACHE_LOCK:
+        if cache_key in _CONSTANT_TENSOR_CACHE:
+            # Cache hit: move to end (most recently used)
+            _CONSTANT_TENSOR_CACHE.move_to_end(cache_key)
+            return _CONSTANT_TENSOR_CACHE[cache_key]
+
+        # Cache miss: create new tensor with device-side fill
+        t = torch.empty((), dtype=dtype, device=device)
+        _C.fill_tensor(t, float(const_val))
+
+        _CONSTANT_TENSOR_CACHE[cache_key] = t
+
+        # Evict least-recently-used entries if over limit
+        while len(_CONSTANT_TENSOR_CACHE) > _CACHE_MAX_SIZE:
+            _CONSTANT_TENSOR_CACHE.popitem(last=False)  # Remove oldest (LRU)
+
+        return t
+
+
+# Smallest coordinate buffer built, in elements.  Growth starts here and
+# doubles, so every cached length is a whole number of sticks at either served
+# width and a shorter request slices out of one without narrowing a stick.  Set
+# above one stick because a coordinate is small next to what reads it: 256
+# elements is 512 bytes at fp16, and starting there spares the doublings a mask
+# of ordinary extent would otherwise walk through on its first pass.
+_ARANGE_SEED_LEN = 256
+
+# Longest coordinate kept, per form.  A cached buffer lives for the process, so
+# without a bound one long request would pin its memory for good.  A longer
+# coordinate is assembled in the graph from the bound's, so it is never
+# requested here (``_arange_ramp`` in decompositions.py).  The
+# column is the costly form: a ``[N, 1]`` buffer spends a whole stick on each
+# element (128 bytes), against 2 or 4 for the ramp.  Its readers are mask rows,
+# which float16 and bfloat16 tile into blocks of at most 1024, so a few blocks'
+# worth covers them; the ramp's bound is 4 MB at float32.  Both are a seed
+# multiple by a power of two, so growth by doubling lands on them exactly.
+_ARANGE_MAX_LEN = {False: 1 << 20, True: 1 << 13}
+
+# One entry per (device, dtype, form), each holding the longest coordinate built
+# so far, up to its form's ``_ARANGE_MAX_LEN``.  Requests shorter than that are
+# served as slices, so an entry only ever grows: a coordinate buffer is a
+# prefix of every longer one, which a per-length cache cannot exploit.  The
+# ramp and the column are kept apart so a plain ``arange`` never builds the
+# costlier column.
+_ARANGE_TENSOR_CACHE: dict[tuple, tuple[int, torch.Tensor]] = {}
+
+
+def clear_arange_tensor_cache():
+    """Release every cached coordinate buffer.
+
+    Companion to ``clear_constant_tensor_cache`` for test isolation: a cached
+    coordinate outlives ``torch.compiler.reset()`` the same way a scalar
+    constant does.
+    """
+    _ARANGE_TENSOR_CACHE.clear()
+
+
+def _build_arange_tensor(length, device, dtype, column):
+    host = torch.arange(length, dtype=dtype)
+    if column:
+        host = host.unsqueeze(-1).clone()
+    return host.to(device)
+
+
+def spyre_arange_tensor(length, device, dtype=torch.float16, column=False):
+    """A cached coordinate of ``length``: the ramp, or a mask's row coordinate.
+
+    ``column=False`` gives the ``[length]`` ramp ``[0, length)``; ``column=True``
+    gives the ``[length, 1]`` form ``out[i][0] = i``.  The column is a distinct
+    buffer rather than a view of the ramp because a ``[N]`` vector admits exactly
+    one device layout (stick on its only dim), leaving ``ramp[:, None]`` against
+    ``ramp[None, :]`` with no feasible assignment.
+
+    WARNING: returns a view of a buffer shared across every forward pass, which
+    MUST NEVER be mutated in place.  Inductor upholds this via
+    ``SpyreArangeFallback``'s buffer in ``V.graph.never_reuse_buffers``, so no
+    later buffer or kernel output takes its storage, its empty
+    ``get_mutation_names()``, and ``should_allocate() == False``, so Inductor
+    never allocates a buffer of its own for it; any pass that changes that
+    contract must update this function.
+
+    The slice is taken here rather than left to the caller because
+    ``SpyreArangeFallback`` declares its device layout from the requested
+    length, so the result must be exactly that long while the buffer behind it
+    may be longer.  Slicing the column's leading dim keeps its trailing stick
+    dim whole.
+
+    Each form keeps only its longest request, up to ``_ARANGE_MAX_LEN``, and a
+    shorter one is served as a slice of it.  A request past that bound is
+    refused: the decomposition assembles a longer coordinate on device instead.
+    """
+    if isinstance(device, str):
+        device = torch.device(device)
+    if device.type != "spyre":
+        # Reached only from generated wrapper code, which emits the device the
+        # node was laid out for.
+        raise ValueError(f"spyre_arange_tensor requires a spyre device, got {device}")
+
+    length = int(length)
+    column = bool(column)
+    max_len = _ARANGE_MAX_LEN[column]
+    if length > max_len:
+        raise ValueError(
+            f"spyre_arange_tensor serves at most {max_len} elements, got {length}"
+        )
+
+    cache_key = ((device.type, device.index), dtype, column)
+
+    with _CACHE_LOCK:
+        cached = _ARANGE_TENSOR_CACHE.get(cache_key)
+
+    if cached is None or cached[0] < length:
+        # Build outside the lock: the host arange and the H2D copy are the
+        # expensive part and need no exclusion, and a duplicate build on a race
+        # is wasteful but correct.
+        grown = _ARANGE_SEED_LEN
+        while grown < length:
+            grown *= 2
+        entry = (grown, _build_arange_tensor(grown, device, dtype, column))
+
+        with _CACHE_LOCK:
+            cached = _ARANGE_TENSOR_CACHE.get(cache_key)
+            if cached is None or cached[0] < grown:
+                # A shorter entry is replaced rather than kept: any slice already
+                # handed out keeps its own reference, so the old buffer lives
+                # exactly as long as it is still read.
+                _ARANGE_TENSOR_CACHE[cache_key] = entry
+                cached = entry
+
+    return cached[1][:length]
 
 
 def find_unimplemented(specs: list) -> UnimplementedOp | None:
@@ -328,10 +810,6 @@ def format_op_spec_list(specs: list, indent: int = 0) -> str:
                 )
             if item.tiled_symbols:
                 lines.append(f"{prefix}  tiled_symbols={item.tiled_symbols}")
-            if item.symbolic_dim_bounds:
-                lines.append(
-                    f"{prefix}  symbolic_dim_bounds={item.symbolic_dim_bounds}"
-                )
         elif isinstance(item, UnimplementedOp):
             lines.append(f"{prefix}UnimplementedOp(op={item.op!r})")
         elif isinstance(item, _LoopClose):

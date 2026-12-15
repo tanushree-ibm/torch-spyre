@@ -12,7 +12,7 @@ import torch
 
 DEFAULT_FLOATING_PRECISION: float = 1e-3
 
-_DYNAMIC_TAG_PREFIXES = ("op__", "dtype__", "module__", "platform__")
+_DYNAMIC_TAG_PREFIXES = ("op__", "dtype__", "module__", "platform__", "testtype__")
 
 MODE_MANDATORY_SUCCESS = "mandatory_success"
 MODE_XFAIL = "xfail"
@@ -57,6 +57,10 @@ _VALID_DTYPE_STRINGS = {
     "complex128",
     "bool",
     "half",
+    "float8_e4m3fn",
+    "float8_e4m3fnuz",
+    "float8_e5m2",
+    "float8_e5m2fnuz",
 }
 # -------------------------------------------
 # Valid tensor generation strategies
@@ -72,6 +76,9 @@ _VALID_INIT_STRATEGIES = {
     "eye",
     "full",
     "file",
+    "randperm",
+    "cumsum_offsets",
+    "uniform",
 }
 
 _VALID_TEST_MODES = {MODE_MANDATORY_SUCCESS, MODE_XFAIL, MODE_XFAIL_STRICT, MODE_SKIP}
@@ -109,6 +116,10 @@ DTYPE_STR_MAP: Dict[str, torch.dtype] = {
     "complex128": torch.complex128,
     "bool": torch.bool,
     "half": torch.half,
+    "float8_e4m3fn": torch.float8_e4m3fn,
+    "float8_e4m3fnuz": torch.float8_e4m3fnuz,
+    "float8_e5m2": torch.float8_e5m2,
+    "float8_e5m2fnuz": torch.float8_e5m2fnuz,
 }
 
 DTYPE_NAMES_ORDERED = sorted(DTYPE_STR_MAP.keys(), key=len, reverse=True)

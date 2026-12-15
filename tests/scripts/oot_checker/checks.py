@@ -1,16 +1,128 @@
 """
-The three independent checks run against the loaded config patterns and
-the parsed test file:
+The checks run against the loaded config patterns and the parsed test file:
 
-  check_duplicates    -- same base name covered by multiple configs
-  check_missing       -- collectable base name not covered by any config
-  check_dead_patterns -- config pattern that matches nothing in the test file
+  check_missing_labels -- config file with no explicit test_suite_config.labels
+  check_duplicates      -- same base name covered by multiple configs
+  check_missing         -- collectable base name not covered by any config
+  check_dead_patterns   -- config pattern that matches nothing in the test file
 """
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from .models import PatternEntry
 from .display import red, yellow, green, cyan, bold
+
+
+# -----------------------
+# CHECK 0: Missing labels
+# -----------------------
+
+
+def check_missing_labels(labels_by_file: dict[Path, list | None]) -> int:
+    """
+    Verify every config file declares an explicit test_suite_config.labels list.
+
+    filter_configs.py no longer defaults an absent labels field to a
+    catch-all tier -- a config with no labels field simply never runs under
+    any TEST_TYPE. That's a silent gap, not a safe default, so it's a hard
+    error here rather than a warning.
+
+    Parameters
+    ----------
+    labels_by_file : dict[Path, list | None]
+        Output of loader.load_labels(). None means the labels key was
+        absent or null in that config file.
+
+    Returns
+    -------
+    int
+        Number of config files missing an explicit labels field.
+    """
+    missing = sorted(
+        (path for path, labels in labels_by_file.items() if labels is None),
+        key=str,
+    )
+
+    if not missing:
+        print(
+            green(
+                f"  [labels] All {len(labels_by_file)} config(s) declare "
+                f"explicit labels.\n"
+            )
+        )
+        return 0
+
+    print(
+        red(
+            f"  [labels] {len(missing)} config file(s) missing an explicit "
+            f"'labels' field:\n"
+        )
+    )
+    for path in missing:
+        print(f"    {red('MISSING')}  {path}")
+        print(
+            "          add test_suite_config.labels: [regression]  "
+            "(if unsure which tier this belongs to)"
+        )
+    print()
+    return len(missing)
+
+
+# ---------------------------
+# CHECK 0b: Invalid platforms
+# ---------------------------
+
+# Values platform.machine() is known to return across this project's CI/Jenkins
+# fleet. Keep in sync with the exclude__plat_* tag convention in
+# oot_test_base_common.py's OOTTestBase._should_run().
+KNOWN_PLATFORMS = {"x86_64", "ppc64le", "s390x"}
+
+
+def check_invalid_platforms(excluded_by_file: dict[Path, list]) -> int:
+    """
+    Verify every exclude__plat_* tag suffix is a platform.machine() string this
+    project actually runs on.
+
+    A typo'd value (e.g. "ppc64" or "power" instead of "ppc64le") silently never
+    matches platform.machine() -- the entry quietly keeps running on the very
+    architecture it meant to exclude. That's a correctness bug, not a style nit,
+    so it's a hard error here, same severity as check_missing_labels.
+
+    Parameters
+    ----------
+    excluded_by_file : dict[Path, list]
+        Output of loader.load_excluded_platforms().
+
+    Returns
+    -------
+    int
+        Number of config files with at least one unrecognized platform value.
+    """
+    bad: dict[Path, list[str]] = {}
+    for path, platforms in excluded_by_file.items():
+        # Case-sensitive on purpose: the runtime matcher (_platform_excluded)
+        # compares exactly against platform.machine(), so "PPC64LE" never matches.
+        unknown = sorted({p for p in platforms if str(p) not in KNOWN_PLATFORMS})
+        if unknown:
+            bad[path] = unknown
+
+    if not bad:
+        print(green("  [platforms] All exclude__plat_* tag suffixes recognized.\n"))
+        return 0
+
+    print(
+        red(
+            f"  [platforms] {len(bad)} config file(s) with an unrecognized "
+            f"exclude__plat_* tag suffix:\n"
+        )
+    )
+    for path in sorted(bad, key=str):
+        print(f"    {red('INVALID')}  {path}: {bad[path]}")
+        print(f"          known values: {sorted(KNOWN_PLATFORMS)}")
+    print()
+    return len(bad)
 
 
 # -----------------------

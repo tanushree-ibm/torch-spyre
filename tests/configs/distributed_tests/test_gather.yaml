@@ -9,6 +9,7 @@
 # directory and launches them with: torchrun --nproc-per-node $AIU_WORLD_SIZE
 
 test_suite_config:
+  labels: [regression, trunk, integration]
   files:
     # Gather Tests
     - path: ${TORCH_DEVICE_ROOT}/tests/distributed/test_gather.py
@@ -19,5 +20,6 @@ test_suite_config:
     # These tests use the spyreccl backend for distributed operations
     supported_dtypes:
       - name: float16
+      - name: bfloat16
       - name: float32
       - name: int32

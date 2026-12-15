@@ -15,15 +15,10 @@
 import os
 import shutil
 from pathlib import Path
-from typing import cast
 
 os.environ.setdefault(
     "TORCH_DEVICE_BACKEND_AUTOLOAD", "0"
 )  # must be before torch import
-os.environ.setdefault(
-    "SEN_COMMON_HEADERS", str(Path(__file__).resolve().parent.parent / "flex")
-)
-
 
 import glob
 
@@ -32,17 +27,6 @@ from setuptools import Command, setup
 PATH_NAME = "torch_spyre"
 PACKAGE_NAME = "torch_spyre"
 DISTRIBUTED_PACKAGE_NAME = "spyre_ccl"
-
-
-def get_torch_spyre_version() -> str:
-    version_ns: dict[str, object] = {}
-    with open(f"{PATH_NAME}/version.py") as f:
-        exec(f.read(), version_ns)
-        version = cast(str, version_ns["__version__"])
-    return version
-
-
-version = get_torch_spyre_version()
 
 
 def check_libflex():
@@ -84,6 +68,7 @@ INCLUDE_DIRS = [
     # "tracy/public"
 ]
 LIBRARY_DIRS = []
+RUNTIME_LIBRARY_DIRS = []  # rpath entries
 
 
 INCLUDE_DIRS += [maybe_download_nlohmann_json()]
@@ -116,6 +101,10 @@ if "RUNTIME_INSTALL_DIR" in os.environ:
         DEEPTOOLS_DIR / "include",
     ]
     LIBRARY_DIRS += [RUNTIME_DIR / "lib"]
+    # libdeeptools-host.so is linked directly (see LIBRARIES); find it again at
+    # run time through the prefix it was built against.
+    LIBRARY_DIRS += [DEEPTOOLS_DIR / "lib"]
+    RUNTIME_LIBRARY_DIRS += [DEEPTOOLS_DIR / "lib"]
 
 # The USE_SPYRE_CCL environment variable can be used to build torch-spyre
 # without support for Multi-Spyre. This is for developers only.
@@ -155,13 +144,9 @@ else:
             "or set the SPYRE_COMMS_INSTALL_DIR to the Spyre Comms install directory."
         )
 
-INCLUDE_DIRS += [os.environ["SEN_COMMON_HEADERS"]]
-
-use_new_system = os.environ.get("NEW_SYSTEM_SETUP", "0") == "1"
-if use_new_system:
-    LIBRARIES = ["flex"]
-else:
-    LIBRARIES = ["sendnn", "sendnn_interface", "flex"]
+# deeptools-host is listed before flex so that "aiupti" can still be inserted
+# directly before flex below.
+LIBRARIES = ["deeptools-host", "flex"]
 
 
 if COMPILE_AIUPTI:  # Include kineto and libaiupti headers
@@ -256,8 +241,9 @@ if __name__ == "__main__":
         ]
         if use_spyre_ccl:
             base_define_macros.append(("USE_SPYRE_CCL", None))
-        if use_new_system:
-            base_define_macros.append(("USE_FLEX_NAMESPACE", None))
+
+        base_define_macros.append(("USE_FLEX_NAMESPACE", None))
+
         if COMPILE_AIUPTI:
             base_define_macros.append(("HAS_AIUPTI", None))
             base_define_macros.append(("USE_KINETO", None))
@@ -269,6 +255,7 @@ if __name__ == "__main__":
                 sources=core_src_paths + distributed_src_paths + profiler_src_paths,
                 include_dirs=[str(p) for p in INCLUDE_DIRS],
                 library_dirs=[str(p) for p in LIBRARY_DIRS],
+                runtime_library_dirs=[str(p) for p in RUNTIME_LIBRARY_DIRS],
                 libraries=LIBRARIES,
                 extra_compile_args={"cxx": EXTRA_CXX_FLAGS},
                 define_macros=base_define_macros

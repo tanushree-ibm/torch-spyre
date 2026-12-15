@@ -23,7 +23,7 @@ import os
 import sys
 from pathlib import Path
 
-import clickhouse_connect
+from spyre_clickhouse_ingest.client import get_client
 
 # ---------------------------------------------------------------------------
 # ClickHouse DDL
@@ -77,17 +77,6 @@ ORDER BY (delivery_id, job_name)
 # ---------------------------------------------------------------------------
 # ClickHouse connection client
 # ---------------------------------------------------------------------------
-
-
-def get_client():
-    return clickhouse_connect.get_client(
-        host=os.environ["CLICKHOUSE_HOST"],
-        port=int(os.environ.get("CLICKHOUSE_PORT", 443)),
-        user=os.environ.get("CLICKHOUSE_USER", "default"),
-        password=os.environ["CLICKHOUSE_PASS"],
-        database=os.environ.get("CLICKHOUSE_DB", "spyre"),
-        secure=True,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -332,19 +321,20 @@ def main() -> None:
     client.command("SELECT 1")
     print("[info] Connected.")
 
-    client.command(_CREATE_TABLE_SQL)
+    schema_client = get_client(role="schema")
+    schema_client.command(_CREATE_TABLE_SQL)
     # CREATE TABLE IF NOT EXISTS above won't add columns to a table that
     # already exists (e.g. from before `stage` was introduced) — upgrade it
     # in place, idempotently.
-    client.command(
+    schema_client.command(
         "ALTER TABLE pytorch_ci_dispatches "
         "ADD COLUMN IF NOT EXISTS stage LowCardinality(String) DEFAULT ''"
     )
-    client.command(
+    schema_client.command(
         "ALTER TABLE pytorch_ci_dispatches "
         "ADD COLUMN IF NOT EXISTS pytorch_sha String DEFAULT ''"
     )
-    client.command(
+    schema_client.command(
         "ALTER TABLE pytorch_ci_dispatches "
         "ADD COLUMN IF NOT EXISTS torch_spyre_sha String DEFAULT ''"
     )

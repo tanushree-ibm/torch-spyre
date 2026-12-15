@@ -2,7 +2,7 @@ torch\_spyre
 ============
 
 When the ``torch_spyre`` package is installed, PyTorch picks it up
-through the ``torch.backends`` autoload entry point — no explicit
+through the ``torch.backends`` autoload entry point; no explicit
 ``import torch_spyre`` is needed. The Spyre backend registers itself
 on first use of ``torch`` and the public API is available under
 ``torch.spyre``, mirroring the ``torch.cuda`` surface.
@@ -277,36 +277,94 @@ A worked example is in :doc:`../user_guide/profiling/index`.
 Profiler
 --------
 
-.. function:: torch_spyre.profiler.is_available() -> bool
+Device presence is ``torch.spyre.is_available()``. Device-side timing uses
+upstream ``torch.profiler`` (see :doc:`../user_guide/profiling/index`).
+``torch_spyre.profiler`` exports FFDC retrieval only:
 
-   Returns ``True`` when the Spyre profiler integration is built into the
-   current package and the device can be profiled. Returns ``False`` in the
-   default build today; the in-tree profiler package is a scaffold whose
-   collection backends are still landing. See
-   :doc:`../user_guide/profiling/index` for the current state and the
-   profiling tooling that is available in the meantime.
+.. function:: torch_spyre.profiler.get_diagnostic_report(output_dir=None) -> dict | None
+
+   Same function as ``torch.spyre.get_diagnostic_report`` below.
 
 FFDC (First Failure Data Capture)
 ---------------------------------
 
 .. function:: torch.spyre.get_diagnostic_report(output_dir=None) -> dict | None
 
-   Return the most recent FFDC diagnostic report, or ``None`` if no reports
-   exist. Reports are written automatically when a failure is captured and
-   ``USE_SPYRE_PROFILER=1`` is set.
+   Return the most recent valid FFDC diagnostic report written by the
+   torch-spyre failure hooks, or ``None`` if no valid report remains.
 
-   Args:
-      output_dir: Directory to search. Defaults to
-         ``~/.cache/torch/inductor/torch-spyre/ffdc_reports`` (respecting
-         ``TORCHINDUCTOR_CACHE_DIR``), with a fallback to the system temp dir.
+   Reports are JSON documents with these top-level sections: capture
+   context (``metadata``), the exception itself (``failure``), environment
+   variables (``environment``), compiler artifact paths (``artifacts``),
+   runtime context (``runtime``), hardware availability
+   (``hardware_state``), and collector completeness (``collector``). The
+   returned dict also includes ``_report_path`` with the absolute path of the
+   loaded report file. That path is local to the host that produced the
+   report (for example a developer machine or CI pod filesystem). It is not
+   published to CI web UIs unless a workflow explicitly prints the report or
+   uploads the report directory as an artifact.
 
-   Example::
+   Reports are written automatically when a failure is captured and
+   ``TORCH_SPYRE_FFDC=1`` is set. Retrieval via this function does not
+   require that environment variable. ``TORCH_SPYRE_FFDC`` is intentionally
+   separate from ``USE_SPYRE_PROFILER`` (the CMake / Kineto profiler build
+   flag).
+
+   Each successful capture writes a new file named
+   ``ffdc_<category>_<YYYYMMDDTHHMMSS>_<microseconds>_<pid>.json``; earlier
+   reports are not overwritten. Categories include ``compile_frontend``,
+   ``compile_backend``, ``runtime_launch``, ``unimplemented``, and
+   ``unknown``. The directory retains the newest 50 files (by modification
+   time) and deletes older ones. Identify a report by that filename
+   (category, UTC timestamp, process id) or by fields inside the JSON such
+   as ``metadata.timestamp``, ``metadata.pid``, ``metadata.host``,
+   ``failure.category``, ``failure.file``, and ``failure.lineno``.
+
+   "Most recent" is the largest UTC timestamp embedded in the filename
+   (``YYYYMMDDTHHMMSS_microseconds``), not ``st_mtime`` and not scoped to
+   the current process. Unreadable or structurally invalid files (for
+   example corrupted JSON, non-UTF-8 content, invalid filenames, a
+   missing string ``failure.category``, FIFOs, or symlinks) are skipped,
+   and ``None`` is returned when no valid report remains. See
+   :ref:`ffdc-selecting-reports` for the full selection rules.
+
+   Capture is gated by ``TORCH_SPYRE_FFDC=1`` at **write** time only.
+   Retrieval does not require that variable, even if it was unset in a
+   later session. The directory **does** have to match: if
+   ``TORCHINDUCTOR_CACHE_DIR`` (or ``TMPDIR``) differs between capture
+   and retrieval, pass the original **report** directory as
+   ``output_dir`` — ``<cache-root>/torch-spyre/ffdc_reports`` (or
+   ``<tempdir>/torch-spyre-ffdc`` on the fallback path), **not** the
+   cache or ``TMPDIR`` root. This function searches ``output_dir`` for
+   JSON files; it does not append ``torch-spyre/ffdc_reports``.
+
+   :param output_dir: Directory containing FFDC JSON files. If ``None``,
+       uses ``<Inductor cache root>/torch-spyre/ffdc_reports``, where the
+       cache root is ``$TORCHINDUCTOR_CACHE_DIR`` or else
+       ``<tempdir>/torchinductor_<user>`` from Inductor ``cache_dir()``
+       (not ``~/.cache/torch/inductor``). ``<tempdir>`` is
+       ``tempfile.gettempdir()``, typically ``/tmp`` on Linux, or
+       ``$TMPDIR`` when that is set. Falls back to
+       ``<tempdir>/torch-spyre-ffdc`` if that root cannot be resolved.
+   :type output_dir: str, optional
+
+   .. code-block:: python
 
       import torch
+      import torch_spyre
 
+      # After a Spyre compile / launch / unimplemented failure in this
+      # process (do not wrap arbitrary user code in a bare except):
       report = torch.spyre.get_diagnostic_report()
       if report is not None:
-          print(report["failure"]["category"], report["failure"]["message"])
+          print(report["failure"]["category"])
+          print(report["_report_path"])
+
+   The same function is also available as
+   ``torch_spyre.profiler.get_diagnostic_report``. For the enable →
+   fail → retrieve → triage workflow, report schema, and
+   interpretation notes, see
+   :doc:`../user_guide/profiling/ffdc`.
 
 Tensor Operations
 -----------------
@@ -347,23 +405,38 @@ Model Loading Utilities
 -----------------------
 
 The ``torch_spyre.model_utils`` module provides utilities that transfer a
-model to Spyre with optimal weight layout. For ``nn.Linear`` layers, weights
-are stickified along ``out_features`` (using ``dim_order=[1, 0]``) so that
-matrix multiplications can run at full throughput without a host-side
-transpose.
+model to Spyre with an optimal per-weight layout. For ``nn.Linear`` layers,
+weights are stickified along ``out_features`` (using ``dim_order=[1, 0]``) so
+that matrix multiplications can run at full throughput without a host-side
+transpose. For ``nn.Embedding`` layers, tables get a gather-optimal
+"indirect access" layout (vocab dim outermost) because they are read as a
+gather rather than a matmul.
 
-.. function:: torch_spyre.model_utils.load_model_to_spyre(model, dtype=None)
+.. function:: torch_spyre.model_utils.load_model_to_spyre(model, dtype=None, use_fp8_weights=False)
 
    Transfer all parameters and buffers of *model* to Spyre. ``nn.Linear``
-   weights use a dimension-swapped layout (``dim_order=[1, 0]``); all other
-   tensors use the default layout. Idempotent: parameters already on Spyre
-   are skipped.
+   weights use a dimension-swapped layout (``dim_order=[1, 0]``);
+   ``nn.Embedding`` tables use a gather-optimal "indirect access" layout
+   (vocab dim outermost, hidden dim split into sticks); all other tensors
+   use the default layout. Idempotent: parameters already on Spyre are
+   skipped.
+
+   When *use_fp8_weights* is ``True``, ``nn.Linear`` weights that are already
+   ``torch.float8_e4m3fn`` are loaded directly into KERNEL layout with 2D stick
+   ``[2, 64]`` and ``ElementArrangement.QFP8WT``, bypassing any runtime
+   quantization step. Non-FP8 parameters are transferred with their normal
+   optimal layouts regardless of this flag.
 
    :param model: The model to transfer.
    :type model: torch.nn.Module
-   :param dtype: Target dtype on Spyre (default: the parameter's existing
-       dtype).
+   :param dtype: Target dtype for non-FP8 weight conversion (default: the
+       parameter's existing dtype). Ignored for FP8 weights when
+       *use_fp8_weights* is ``True``.
    :type dtype: torch.dtype or None
+   :param use_fp8_weights: If ``True``, ``torch.float8_e4m3fn`` Linear weights
+       are loaded with KERNEL layout and ``QFP8WT`` arrangement. Use this for
+       pre-quantized FP8 model checkpoints.
+   :type use_fp8_weights: bool
    :returns: The model with all parameters on Spyre.
    :rtype: torch.nn.Module
 
@@ -375,6 +448,33 @@ transpose.
 
       model = MyModel()
       load_model_to_spyre(model)
+      compiled = torch.compile(model)
+
+.. function:: torch_spyre.model_utils.load_fp8_model_to_spyre(model)
+
+   Convenience wrapper around :func:`load_model_to_spyre` for models whose
+   ``nn.Linear`` weights are already quantized to ``torch.float8_e4m3fn``.
+   Each FP8 weight is DMA'd directly into KERNEL layout with 2D stick ``[2, 64]``
+   and ``ElementArrangement.QFP8WT``, so ``_scaled_mm`` can consume it without
+   any runtime quantization overhead.
+
+   Non-FP8 parameters (biases, layer norms, embeddings) are transferred with
+   their normal optimal layouts.
+
+   :param model: The pre-quantized FP8 model to transfer.
+   :type model: torch.nn.Module
+   :returns: The model with all parameters on Spyre.
+   :rtype: torch.nn.Module
+
+   Example:
+
+   .. code-block:: python
+
+      from transformers import AutoModelForCausalLM
+      from torch_spyre.model_utils import load_fp8_model_to_spyre
+
+      model = AutoModelForCausalLM.from_pretrained("ibm-granite/granite-3.3-8b-instruct-fp8")
+      model = load_fp8_model_to_spyre(model)
       compiled = torch.compile(model)
 
 .. function:: torch_spyre.model_utils.patch_module_to_for_spyre()
@@ -428,6 +528,7 @@ manipulation of device tensor layouts. See
           device_size=[4, 2, 64],
           stride_map=[128, 64, 1],
           device_dtype=DataFormats.SEN169_FP16,
+          valid_elements={(0,): 4, (1, 2): 128},  # host [4, 128]
       )
 
    The ``dim_order`` parameter controls which logical dimension is
@@ -576,17 +677,22 @@ Environment Variables
      - Purpose
    * - ``TORCH_SPYRE_DEBUG=1``
      - Build-time: enable C++ debug logging and ``-O0`` builds.
-       Runtime: deprecated, use ``TORCH_LOGS='spyre:DEBUG'`` instead
+       Runtime: deprecated, use ``TORCH_LOGS='+torch_spyre'`` instead
        (see ``torch_spyre.logging_config``)
    * - ``TORCH_SPYRE_DOWNCAST_WARN=0``
      - Suppress int64 → int32 downcast warnings
-   * - ``SPYRE_INDUCTOR_LOG=1``
-     - *Deprecated*. Use ``TORCH_LOGS='spyre.inductor:INFO'``. Enables Spyre
-       Inductor logging
-   * - ``SPYRE_INDUCTOR_LOG_LEVEL=DEBUG``
-     - *Deprecated*. Set the level in ``TORCH_LOGS`` (e.g.
-       ``spyre.inductor:DEBUG``). Sets Spyre Inductor log verbosity (DEBUG,
-       INFO, WARNING, ERROR)
+   * - ``TORCH_SPYRE_FFDC=1``
+     - Enable first-failure data capture at write time. Retrieve the report
+       with :func:`torch.spyre.get_diagnostic_report`
+   * - ``TORCH_SPYRE_NUM_HOST_COMPUTE_STREAMS``
+     - Size of the host-compute stream pool used by program correction
+       (default ``4``, maximum ``8``)
+   * - ``SPYRE_HAZARD_TRACKER``
+     - Split the program-correction triple across the ``S_prep`` and
+       ``S_dev`` streams and let flex insert the cross-stream H2D-to-compute
+       edge, overlapping the two stages. Off by default, which keeps the
+       single-stream FIFO ordering. On values match flex's grammar exactly:
+       ``1``, ``true``, ``t``, ``yes``, ``y``
    * - ``SPYRE_LOG_FILE=path``
      - *Deprecated*. Mapped to the top-level ``spyre`` logger file handler.
        Redirects Spyre Inductor logs to a file
@@ -612,23 +718,58 @@ Environment Variables
    * - ``LX_PLANNING``
      - Enable LX scratchpad planning (default ``1``; set ``0`` to skip the
        ``scratchpad_planning`` pass)
+   * - ``SPYRE_LX_PLANNER_RELAYOUT``
+     - Enable certified LX-to-LX movement, exact fused-axis views,
+       consumer-compatible producer ordering and same-core restickify
+       residency (default ``1``). Set ``0`` to disable these optional
+       optimizations; ownership and capacity checks remain active. Allocator
+       selection and the LX budget are unchanged. Unsupported ownership or
+       insufficient space still uses HBM.
    * - ``CO_OPTIMIZING_LX_PLANNING``
-     - Use the co-optimizing LX allocator strategy (default ``0``)
+     - Use the co-optimizing LX allocator strategy (default ``1``)
+   * - ``CPSAT_TIME_LIMIT_SECONDS``
+     - Wall-clock budget for one CP-SAT solve (default ``60``; ``0``
+       disables the limit). Applies separately to each optimization phase.
+       A timeout may return a feasible plan without proving optimality.
+   * - ``CPSAT_TABLE_CAP``
+     - The largest table, in entries, that the table lowering of the CP-SAT
+       cost objective (``scratchpad/cpsat_table_lowering.py``) makes
+       (``config.cpsat_table_cap``; default ``8192``). By default an
+       objective that needs a larger table is refused with
+       ``TableLoweringError``, which fails the compile: raise the cap, or
+       set ``CPSAT_TABLE_LOWERING_FALLBACK``
+   * - ``CPSAT_TABLE_LOWERING_FALLBACK``
+     - What a CP-SAT solve does when the table lowering refuses its cost
+       objective, for a table past ``CPSAT_TABLE_CAP`` or a node it has no
+       lowering for (``config.cpsat_table_lowering_fallback``; default
+       ``0``). ``0`` fails the compile with ``TableLoweringError``. ``1``
+       logs a warning that names the refusal and solves by the
+       lexicographic ladder objective instead, which prices no relayout
    * - ``HBM_POOL_PLANNING``
      - Enable HBM-pool planning for intermediates not in LX
        (default ``1``)
-   * - ``GLOBAL_STICK_OPTIMIZER``
-     - Enable the global stick-dimension optimizer (default ``1``)
-   * - ``SPYRE_CORE_ID_K_FAST_EMISSION``
-     - Permute physical core IDs at SDSC emission so K-collaborator cores
-       sit on adjacent ring positions, reducing PSUM chain hops (default
-       ``1``)
+   * - ``FRONTEND_POOL_ALLOCATION``
+     - Allocate each SDSC bundle's HBM pool as a front-end PyTorch tensor
+       passed in as ``%pool_base_addr``, instead of the backend
+       self-allocating via ``sdscbundle.device_mem_allocate``
+       (default ``0``)
+   * - ``SPYRE_BACKEND_LOOP_UNROLL``
+     - Enable SDSC-bundle backend loop unrolling (default ``1``). Set ``0``
+       to preserve counted device loops; this requires autopilot. Set before
+       importing torch-spyre. Accepts case-insensitive ``1``/``true``/``yes``
+       and ``0``/``false``/``no``; invalid values raise an error. The resolved
+       boolean is part of the kernel cache key. See
+       :doc:`/compiler/working_set_reduction` for Python configuration.
+   * - ``SPYRE_K_FAST_PLAIN_REDUCTIONS``
+     - Give split plain reductions (sum, mean, max, min, prod, exx2, absmax and
+       quantscalepertokenfp8) the K-fast core order of split-K matmuls, so the
+       cores that share one output slice get adjacent core IDs (default ``1``)
    * - ``BUNDLE_SYMBOLIC_ARGS``
      - Emit LPDDR5 tensor addresses as runtime symbols rather than baked
        integers (default ``1``)
    * - ``LAYOUT_SOLVER``
-     - LX scratchpad layout solver strategy: ``greedy`` (default),
-       ``bestfit``, ``firstfit``, ``cpsat``, ``simulated_annealing``.
+     - LX scratchpad layout solver strategy: ``cpsat`` (default),
+       ``bestfit``, ``firstfit``, ``simulated_annealing``.
        See :doc:`/compiler/scratchpad_planning`
    * - ``SPYRE_INDUCTOR_ENABLE_REDUCTION_TILING``
      - Enable reduction tiling in the pre-scheduling pipeline (default
@@ -636,19 +777,154 @@ Environment Variables
    * - ``SPYRE_LOG_PASSES``
      - Comma-separated list of pass names after which to log the
        op-spec IR at pipeline stage boundaries (default empty)
+   * - ``TORCH_SPYRE_TIMING``
+     - Record structured per-compile frontend timings: one JSON event per
+       pass pipeline and per pass, with input/output graph sizes and
+       analysis-call counts, plus PyTorch's own compile phases (default
+       ``0``)
+   * - ``TORCH_SPYRE_TIMING_OUT``
+     - Destination for the ``TORCH_SPYRE_TIMING`` record. The pid is
+       inserted before the suffix, so ``rec.json`` is written as
+       ``rec.<pid>.json``. Empty writes nothing (default empty)
+   * - ``TORCH_SPYRE_FRONTEND_ONLY``
+     - Measurement mode: run a compile through backend-input generation and
+       stop before the backend compiler. Produces no runnable kernel --
+       calling one raises (default ``0``)
+   * - ``SPYRE_DUMP_COST``
+     - Print the predicted-runtime report after pre-scheduling: one total
+       plus a per-kernel breakdown (default ``0``).
+       See :doc:`/compiler/cost_model`
    * - ``MAX_BUCKETS``
-     - Maximum number of work division buckets (default ``32``)
-   * - ``MIN_DEFAULT_GRANULARITY``
-     - Minimum default granularity for work division (default ``4``)
-   * - ``SPYRE_INDUCTOR_IGNORE_HINTS``
-     - Ignore ``spyre_hint`` annotations: ``work_div={...}``
-       work-division hints, hint-based working-set reduction, and
-       span-overflow coarse-tiling hints (default ``0``)
+     - Maximum number of buckets, ``max / granularity``, a declared dimension
+       may have (default ``256``)
+   * - ``SPYRE_INDUCTOR_IGNORE_WORK_DIV_HINTS``
+     - Ignore ``spyre_hint(work_div={...})`` work-division hints and use
+       the automatic work-distribution planner (default ``0``)
    * - ``SPYRE_INDUCTOR_IGNORE_SPAN_OVERFLOW_HINTS``
-     - Ignore only span-overflow coarse-tiling hints; a narrower
-       alternative to ``SPYRE_INDUCTOR_IGNORE_HINTS``.  Defaults to
-       ``1`` (disabled/opt-in): set to ``0`` to enable automatic
-       span-overflow coarse tiling.
+     - Ignore the compiler-generated span-overflow coarse-tiling hints.
+       Defaults to ``1`` (disabled/opt-in): set to ``0`` to enable
+       automatic span-overflow coarse tiling. A tiling that nests more than
+       one loop level, which a very large matmul can need, raises
+       ``Unsupported`` (#6088).
+   * - ``SPYRE_INDUCTOR_SDSC_CACHE``
+     - Cache and reuse ``sdsc.json`` files during codegen when two OpSpecs
+       produce identical SuperDSC content, reducing bundle size for
+       programs with loops (default ``1``; set ``0`` to disable)
+   * - ``SPYRE_VALIDATE_OP_SPECS``
+     - Validate OpSpecs at pipeline stage boundaries to catch invariant
+       violations early (default ``1``; set ``0`` to disable)
+   * - ``SPYRE_VALIDATE_EVERY_PASS``
+     - Check the topological order of ``graph.operations`` after every
+       pre-scheduling pass, to name the pass that broke it. The check
+       after the last pass always runs (default ``0``; set ``1`` to
+       enable)
+   * - ``SPYRE_CONV2D_DIRECT``
+     - Emit a native conv2d SDSC (``opFuncName="conv2d"`` on the ``pt``
+       unit) instead of the im2col + matmul decomposition. Off by default
+       (``0``); the decomposition remains the default path and the fallback
+       for grouped, transposed, or non-fp16 cases
+   * - ``SPYRE_INDUCTOR_DISABLE_CONV2D_SPATIAL_SPLIT``
+     - For a strided direct-lowered conv2d, forbid splitting the output
+       spatial dims across cores so each core computes whole spatial rows
+       and columns (default ``1``; set ``0`` to opt out)
+   * - ``TORCH_SPYRE_KTIR``
+     - Opt-in OpSpec-to-KTIR emitter (experimental). When enabled the
+       scheduler emits ``async_compile.ktir(...)`` instead of the SDSC
+       bundle; inert by default (``0``), leaving the SDSC path unchanged
+   * - ``KTIR_DEVICE_MLIR``
+     - Path to a ``.mlir`` file declaring the target device for the KTIR
+       execution path (default empty)
+   * - ``SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS``
+     - Wall-clock limit on one backend-compiler (``dbo-opt``) invocation,
+       on both the SDSC bundle and KTIR paths (default ``60``;
+       non-positive values disable the limit)
+   * - ``ENABLE_LX_CONTEXT_SWITCHING``
+     - Bracket opaque ``FallbackKernel`` calls that have no native Spyre
+       lowering with per-buffer LX dump and restore clones, so LX-resident
+       buffers survive the call (default ``1``; set ``0`` to disable)
+   * - ``SPYRE_LX_SOLVER_RELAYOUT``
+     - Let a co-optimizing solver that decides LX relayouts (today only
+       CP-SAT) choose them (default ``1``). Set ``0`` to offer it no relayout
+       candidates, so an edge whose views differ spills to HBM and nothing
+       else about the plan changes. Unlike ``SPYRE_LX_PLANNER_RELAYOUT=0``,
+       restickify residency and fused-axis views stay on. Used by the
+       cost-model sweep to measure the spill side of an edge
+   * - ``SPYRE_LX_SOLVER_RELAYOUT_GROUPS_PER_EDGE``
+     - Number of destination views the CP-SAT relayout enumeration keeps per
+       (source, consumer) edge, cheapest first (default ``4``; ``0`` keeps
+       every view)
+   * - ``SPYRE_LX_SOLVER_RELAYOUT_PRESOLVE_MAX_COPIES``
+     - For unpriced CP-SAT solves, skip presolve above this many relayout
+       copies (default ``0``, which disables the threshold)
+   * - ``SPYRE_READ_COPY_ELISION``
+     - Remove a proven-redundant read copy after LX planning; a failed proof
+       leaves the graph unchanged (default ``1``; set ``0`` to disable)
+   * - ``SPYRE_DUMP_COST_EXPR_FILE``
+     - Append one JSON record per co-optimized graph with the symbolic cost
+       objective, the chosen symbol values, each term evaluated under them,
+       the terms the solver adds outside the expression, and the total it
+       minimized (default empty)
+   * - ``SPYRE_DUMP_COST_FILE``
+     - Destination file for the ``SPYRE_DUMP_COST`` output. Empty writes to
+       stderr (default empty)
+   * - ``SPYRE_KERNEL_CACHE``
+     - Cache compiled Spyre kernels on disk and reuse them across
+       invocations (default ``0``; set ``1`` to enable). When enabled,
+       ``LIB_VERSION_FILE`` must point at the compiler version file, which
+       supplies the compiler version for the cache key. If it is unset, the
+       cache key cannot be computed: torch-spyre logs a warning and compiles
+       that kernel without caching instead of failing. Set
+       ``SPYRE_KERNEL_CACHE=0`` to run without caching when no version file is
+       available
+   * - ``LIB_VERSION_FILE``
+     - Path to the compiler version file read to form the kernel-cache key.
+       Used when ``SPYRE_KERNEL_CACHE=1``; if it is unset while caching is on,
+       that kernel is compiled without caching and a warning is logged
+   * - ``TORCH_SPYRE_PRECOMPUTED_KERNEL_KEY``
+     - Reuse the kernel-cache key that codegen stored in the generated
+       wrapper, instead of building the SDSC JSON of every OpSpec again just
+       to compute the key when a cached wrapper is loaded (default ``0``; set
+       ``1``, ``true`` or ``yes`` to enable). Needs ``SPYRE_KERNEL_CACHE=1``.
+       The stored key is used only when its fingerprint (versions, config,
+       torch-spyre sources and ``_C`` file) matches the running process;
+       otherwise the key is computed as usual. Any edit under
+       ``torch_spyre/_inductor`` changes the fingerprint, so a build with
+       local edits computes its keys again. ``verify`` computes both and
+       raises ``PrecomputedKernelKeyMismatch`` if they differ. Any other value
+       warns and leaves it off. Generated wrappers now pass a
+       ``precomputed_key`` keyword to ``async_compile.sdsc()``, so code that
+       replaces ``sdsc`` must accept it
+   * - ``TORCH_SPYRE_CACHE_SCAN``
+     - Let the FX graph and AOTAutograd caches keep graphs that use the
+       ``scan`` op, such as attention built on ``for_each_tile`` (default
+       ``1``; set ``0`` to disable). Without it, these graphs compile again in
+       every process. It uses Inductor's ``unsafe_marked_cacheable_functions``
+       (see ``_allow_scan_graph_caching``). With ``SPYRE_KERNEL_CACHE=1`` too,
+       a restart also reuses the compiled Spyre kernels for these graphs
+   * - ``SPYRE_NUM_CPUS``
+     - CPUs CP-SAT uses to size its search worker pool (config
+       ``num_cpus``; ``config.patch(num_cpus=1)`` gives one worker). When
+       unset, or not a positive integer, ``num_cpus`` is ``None`` and the
+       count is derived from the cgroup v2 quota, then ``psutil``, then
+       ``os.cpu_count()``. Not part of the compile cache key, so a cached
+       compile is reused whatever the value
+   * - ``AUTO_COARSE_TILING``
+     - Let the co-optimizing solver choose coarse tiling for ops the search
+       deems tileable (default ``0``)
+   * - ``SPYRE_SINK_COLLECTIVE_WAITS``
+     - Schedule each collective wait as late as its consumers allow, so
+       compute that does not depend on the collective runs in its own bundle
+       rather than being fused behind the wait (default ``0``)
+   * - ``SPYRE_LX_EXTENDED_OWNERSHIP``
+     - Enable the optional ownership proofs and local reads added after prefix
+       support (default ``1``; set ``0`` to keep the earlier ownership and
+       prefix rules)
+   * - ``SPYRE_NDO_MATMUL_OUTPUT_REORDER``
+     - Extend the phase-2 matmul perf reorder (NDO) to the matmul's own output
+       buffer in addition to its input buffers (default ``0``)
+   * - ``MIN_RESERVED_DIM_SIZE``
+     - Minimum size a reserved dimension is held to when reserving HBM for a
+       dynamic shape (default ``8``)
 
 **Device enumeration** (``torch_spyre/csrc/spyre_device_enum.cpp``):
 
@@ -665,6 +941,10 @@ Environment Variables
    * - ``FLEX_DEVICE``
      - Select the underlying flex runtime mode (``PF``, ``VF``, or
        ``MOCK``)
+   * - ``LOCAL_RANK``
+     - Per-process rank set by torchrun. Seeds the logical Spyre device
+       index when ``set_device()`` has not been called (0 when unset;
+       invalid or out-of-range values raise)
 
 **Internal:**
 
@@ -689,3 +969,7 @@ Environment Variables
      - Verbose PyTorch Inductor logging
    * - ``TORCH_COMPILE_DEBUG=1``
      - Dump Inductor debug artifacts
+   * - ``TORCHINDUCTOR_COMPILE_THREADS``
+     - Number of Inductor compile workers. Independent backend kernels
+       compile in parallel when this is greater than ``1``; a value of
+       ``1`` executes compilation inline

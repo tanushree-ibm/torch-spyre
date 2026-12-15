@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import ast
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -85,9 +85,12 @@ def make_tensor_from_conf(
     init_args = dict(tconf.get("init_args", {}))
 
     with torch.random.fork_rng(devices=[]):
-        assert init == "rand" or init == "randint" or init == "xavier", (
-            f"Unknown init: {init}"
-        )
+        assert (
+            init == "rand"
+            or init == "randint"
+            or init == "xavier"
+            or init == "cumsum_offsets"
+        ), f"Unknown init: {init}"
         if seed is not None:
             torch.manual_seed(int(seed))
         if init == "rand":
@@ -114,6 +117,19 @@ def make_tensor_from_conf(
             t = torch.nn.init.xavier_uniform_(
                 torch.empty(tuple(shape), dtype=dtype, device="cpu")
             )
+        elif init == "cumsum_offsets":
+            # for torch._grouped_mm
+            total = int(init_args.get("total", -1))
+            if total < 0:
+                raise ValueError(
+                    "Invalid value (total for cumsum_offsets): must be provided (via init_args) and must be positive"
+                )
+            counts = torch.zeros(shape[0], dtype=dtype, device="cpu")
+            counts.scatter_add_(
+                0, torch.randint(0, shape[0], (total,)), torch.ones(total, dtype=dtype)
+            )
+            t = torch.cumsum(counts, dim=0, dtype=dtype)
+            assert t[-1] == total
         else:
             raise ValueError(f"Unknown init: {init}")
 
@@ -152,6 +168,18 @@ def to_device(x: Any, device: torch.device) -> Any:
     return x
 
 
+def first_tensor_dtype(out: Any) -> Optional[torch.dtype]:
+    """Return the dtype of the first tensor in an op output, or None if none."""
+    if torch.is_tensor(out):
+        return out.dtype
+    if isinstance(out, (tuple, list)):
+        for x in out:
+            dt = first_tensor_dtype(x)
+            if dt is not None:
+                return dt
+    return None
+
+
 def _normalize_out(out: Any) -> Any:
     """
     Normalize operation output to a consistent format for comparison.
@@ -168,6 +196,53 @@ def _normalize_out(out: Any) -> Any:
     return out
 
 
+def _assert_same_metadata(
+    ref_out: torch.Tensor,
+    test_out: Any,
+    *,
+    case_name: str,
+    description,
+) -> None:
+    """
+    Compare tensor metadata only, ignoring the element values.
+
+    Used for ops such as ``torch.empty_like`` whose output holds
+    uninitialized memory: the values are non-deterministic by definition, so
+    only shape/dtype/layout/stride are meaningful to check.
+    """
+    if not torch.is_tensor(test_out):
+        raise AssertionError(
+            f"{case_name} FAILED since output type does not match the "
+            f"expected result\n"
+            f"type: expected {type(ref_out).__name__}, "
+            f"got {type(test_out).__name__}\n"
+            f"location in a model: {description}\n"
+        )
+
+    mismatches = []
+    if tuple(test_out.shape) != tuple(ref_out.shape):
+        mismatches.append(
+            f"shape: expected {tuple(ref_out.shape)}, got {tuple(test_out.shape)}"
+        )
+    if test_out.dtype != ref_out.dtype:
+        mismatches.append(f"dtype: expected {ref_out.dtype}, got {test_out.dtype}")
+    if test_out.layout != ref_out.layout:
+        mismatches.append(f"layout: expected {ref_out.layout}, got {test_out.layout}")
+    if test_out.stride() != ref_out.stride():
+        mismatches.append(
+            f"stride: expected {ref_out.stride()}, got {test_out.stride()}"
+        )
+
+    if mismatches:
+        details = "\n".join(mismatches)
+        raise AssertionError(
+            f"{case_name} FAILED since output metadata does not match the "
+            f"expected result\n"
+            f"{details}\n"
+            f"location in a model: {description}\n"
+        )
+
+
 def _assert_same(
     testCase,
     ref_out: Any,
@@ -177,11 +252,20 @@ def _assert_same(
     atol: float,
     case_name: str,
     description,
+    metadata_only: bool = False,
 ) -> None:
     ref_out = _normalize_out(ref_out)
     test_out = _normalize_out(test_out)
 
     if torch.is_tensor(ref_out):
+        if metadata_only:
+            _assert_same_metadata(
+                ref_out,
+                test_out,
+                case_name=case_name,
+                description=description,
+            )
+            return
         try:
             testCase.assertEqual(test_out, ref_out, atol=atol, rtol=rtol)
         except AssertionError as e:
@@ -204,7 +288,12 @@ def _assert_same(
                 atol=atol,
                 case_name=case_name,
                 description=description,
+                metadata_only=metadata_only,
             )
+        return
+
+    if metadata_only:
+        assert type(test_out) is type(ref_out)
         return
 
     assert test_out == ref_out
@@ -265,6 +354,11 @@ def parse_dtype(spec) -> torch.dtype:
     )
 
 
+# Seed offset for kwmap tensors, kept clear of the per-input seed range
+# (seed + i * 1000) so kwmap and inputs never draw identical data.
+KWMAP_SEED_OFFSET = 1_000_000
+
+
 def make_SampleInput(
     case: Dict[str, Any], seed, dtype: torch.dtype, test_device: torch.device
 ) -> SampleInput:
@@ -293,15 +387,22 @@ def make_SampleInput(
         elif "value" in inp:
             val = inp["value"]
             if isinstance(val, str):
-                try:
-                    val = ast.literal_eval(val)
-                except (ValueError, SyntaxError):
-                    pass
-                # if test target is tensor.to("cuda:0"), replace "cuda:0" with test_device
                 op_name = case.get("op")
-                if test_device is not None and op_name == "torch.to":
-                    if "cuda" in val:
+                # For tensor.to(...), a string value is either a device
+                # ("cuda:0") or a dtype ("torch.float32"). ast.literal_eval
+                # cannot parse either, so resolve them explicitly.
+                if op_name == "torch.to":
+                    if val.startswith("torch.") and not val.startswith(
+                        ("torch.cuda", "torch.cpu")
+                    ):
+                        val = parse_dtype(val)
+                    elif test_device is not None and "cuda" in val:
                         val = test_device
+                else:
+                    try:
+                        val = ast.literal_eval(val)
+                    except (ValueError, SyntaxError):
+                        pass
             cpu_args.append(val)  # python scalar or list, etc.
         elif "py" in inp:
             cpu_args.append(parse_py_value(inp["py"]))
@@ -309,8 +410,38 @@ def make_SampleInput(
             raise ValueError(f"Unknown input entry: {inp}")
 
     attrs: dict[Any, Any] = dict(case.get("attrs", {}))
-    for key, value in case.get("kwmap", {}).items():
-        if key == "dtype":
+    # kwmap tensors get seeds from a separate block so they never collide with
+    # the per-input seeds derived above (seed + i * 1000).
+    kwmap_seed_base = None if seed is None else int(seed) + KWMAP_SEED_OFFSET
+    for k, (key, value) in enumerate(case.get("kwmap", {}).items()):
+        kw_seed = None if kwmap_seed_base is None else kwmap_seed_base + k * 1000
+
+        # A kwmap value may be a tensor spec using the same schema as an
+        # "inputs" entry, e.g.
+        #   kwmap:
+        #     offs:
+        #       tensor:
+        #         shape: [1, 24]
+        #         stride: [24, 1]
+        #         dtype: torch.float32
+        #         init: rand
+        if isinstance(value, dict) and "tensor" in value:
+            tensor_conf = value["tensor"]
+            value = make_tensor_from_conf(
+                tensor_conf,
+                dtype=parse_dtype(tensor_conf.get("dtype", dtype_str)),
+                seed=kw_seed,
+            )
+        elif isinstance(value, dict) and "tensor_list" in value:
+            value = [
+                make_tensor_from_conf(
+                    t,
+                    dtype=parse_dtype(t.get("dtype", dtype_str)),
+                    seed=(None if kw_seed is None else kw_seed + j),
+                )
+                for j, t in enumerate(value["tensor_list"])
+            ]
+        elif key == "dtype":
             value = parse_dtype(value)
         else:
             if isinstance(value, str):
@@ -338,10 +469,14 @@ def run_test(
     test_sample: SampleInput,
     device: torch.device,
     compile_backend: str,
-    rtol: float,
-    atol: float,
+    tolerance: Callable[[Optional[torch.dtype]], Tuple[float, float]],
     description: str = "",
 ) -> None:
+    """Run op on CPU and device and compare the results.
+
+    tolerance maps the dtype of the reference output (None when the output
+    holds no tensor) to the (rtol, atol) pair used for the comparison.
+    """
     op_name = op.aten_name
     adapter = OP_REGISTRY[op_name]
 
@@ -367,6 +502,7 @@ def run_test(
             test_out = test_sample.input
 
     ref_out_cpu = to_device(ref_out, torch.device("cpu"))
+    rtol, atol = tolerance(first_tensor_dtype(ref_out_cpu))
 
     # Check if the operation specifies CPU device
     FACTORY_METHODS = {
@@ -426,4 +562,5 @@ def run_test(
         atol=atol,
         case_name=case_name,
         description=description,
+        metadata_only=adapter.uninitialized_output,
     )

@@ -18,6 +18,9 @@
 #include <pybind11/chrono.h>
 #include <torch/python.h>
 
+#include <atomic>
+#include <chrono>
+#include <exception>
 #include <spyre_comms.hpp>
 #include <torch/csrc/distributed/c10d/Backend.hpp>
 #include <torch/csrc/distributed/c10d/Store.hpp>
@@ -168,9 +171,21 @@ class SpyreCCLBackend : public c10d::Backend {
 
   /*
    * Shutdown
+   *
+   * shutdown() releases this backend's reference on spyre_comms by calling
+   * spyre_comms::finalize_library(). It is idempotent: only the first call
+   * (from destroy_process_group() or the destructor) finalizes. It is called
+   * explicitly by destroy_process_group() so that finalization does not depend
+   * on every Python reference to the ProcessGroup being dropped (compile
+   * caches, device meshes, etc. can keep it alive past teardown).
+   *
+   * abort() is not supported by the underlying spyre_comms library and will
+   * throw SpyreCCLNotSupportedException.
    */
-  void abort() {};
-  void shutdown() {};
+  void abort() override {
+    throw SpyreCCLNotSupportedException(getBackendName(), __func__);
+  }
+  void shutdown() override;
 
   /*
    * Backend registration
@@ -181,6 +196,9 @@ class SpyreCCLBackend : public c10d::Backend {
 
  private:
   std::shared_ptr<spyre_comms::Context> group_context_;
+  // True while this backend holds one initialize_library() reference that has
+  // not yet been released by finalize_library().
+  std::atomic<bool> library_ref_held_{false};
 
   [[nodiscard]] spyre_comms::TensorInfo getTensorInfo(const at::Tensor& input);
   void prepare_tensor(const at::Tensor& input_tensor,
@@ -207,7 +225,11 @@ class SpyreCCLWork : public Work {
 
  private:
   c10::intrusive_ptr<c10::ivalue::Future> future_;
+  // Keep an allgather's borrowed input (including materialized views) alive.
+  at::Tensor input_tensor_;
   std::shared_ptr<spyre_comms::WorkSchedule> work_schedule_;
+  bool completed_ = false;
+  std::exception_ptr exception_ = nullptr;
 };
 
 }  // namespace c10d

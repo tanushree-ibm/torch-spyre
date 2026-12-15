@@ -120,21 +120,6 @@ class TestFormatOpSpecList:
         assert "OpSpec(op='add'" in result
         assert "is_reduction=False" in result
         assert "tiled_symbols" not in result
-        assert "symbolic_dim_bounds" not in result
-
-    def test_op_spec_with_symbolic_dim_bounds(self):
-        op = OpSpec(
-            op="conv2d",
-            is_reduction=False,
-            iteration_space={m: (sympify(128), 1)},
-            args=[_make_tensor_arg(True, 0, [128, 64], [m, n])],
-            op_info={},
-            symbolic_dim_bounds={"s97": (256, 64)},
-        )
-        result = format_op_spec_list([op])
-
-        assert "symbolic_dim_bounds=" in result
-        assert "'s97': (256, 64)" in result
 
     def test_single_loop_spec(self):
         matmul = _make_matmul_op()
@@ -195,10 +180,30 @@ class TestFormatOpSpecList:
 # ---------------------------------------------------------------------------
 
 
-class TestSpyreKernelLogging:
-    """Tests for logger.info calls in SpyreKernel.codegen_kernel."""
+def _make_test_kernel():
+    from torch_spyre._inductor.spyre_kernel import SpyreKernel
 
-    def test_logs_at_both_stages(self):
+    kernel = SpyreKernel.__new__(SpyreKernel)
+    kernel.op_specs = [_make_add_op()]
+    kernel.indirect_vars = None
+    kernel.indirect_sizes = {}
+    kernel.args = MagicMock()
+    kernel.args.python_argdefs.return_value = (None, [])
+    kernel.spyre_kernel_args = []
+    kernel._alignment_repeat_info = {}
+    kernel.failed_node = None
+    kernel.pool_size = 0
+    return kernel
+
+
+class TestSpyreKernelLogging:
+    """Tests for logger.info calls in SpyreKernel.check_op_specs.
+
+    Operations are finished as they are created, so the sequence is logged
+    once, in its finished form, after loop wrapping.
+    """
+
+    def test_logs_the_finished_sequence_once(self):
         logger = logging.getLogger("spyre.inductor.spyre_kernel")
         with patch.object(logger, "isEnabledFor", return_value=True):
             with patch.object(logger, "info") as mock_info:
@@ -206,24 +211,13 @@ class TestSpyreKernelLogging:
                     "torch_spyre._inductor.spyre_kernel.format_op_spec_list",
                     return_value="<formatted>",
                 ) as mock_fmt:
-                    from torch_spyre._inductor.spyre_kernel import SpyreKernel
-
-                    kernel = SpyreKernel.__new__(SpyreKernel)
-                    kernel.op_specs = [_make_add_op()]
-                    kernel.indirect_vars = None
-                    kernel.indirect_sizes = {}
-                    kernel.args = MagicMock()
-                    kernel.args.python_argdefs.return_value = (None, [])
-                    kernel.spyre_kernel_args = []
-
-                    with patch("torch_spyre._inductor.spyre_kernel.simplify_op_spec"):
-                        kernel.codegen_kernel()
+                    kernel = _make_test_kernel()
+                    kernel.check_op_specs()
 
                     info_calls = mock_info.call_args_list
                     labels = [c.args[0] for c in info_calls if "OP SPECS" in c.args[0]]
-                    assert any("CREATION/LOOP-WRAPPING" in lbl for lbl in labels)
-                    assert any("SIMPLIFICATION" in lbl for lbl in labels)
-                    assert mock_fmt.call_count >= 2
+                    assert labels == ["OP SPECS AFTER SIMPLIFICATION\n%s"]
+                    assert mock_fmt.call_count == 1
 
     def test_no_formatting_when_logging_disabled(self):
         logger = logging.getLogger("spyre.inductor.spyre_kernel")
@@ -231,18 +225,8 @@ class TestSpyreKernelLogging:
             with patch(
                 "torch_spyre._inductor.spyre_kernel.format_op_spec_list"
             ) as mock_fmt:
-                from torch_spyre._inductor.spyre_kernel import SpyreKernel
-
-                kernel = SpyreKernel.__new__(SpyreKernel)
-                kernel.op_specs = [_make_add_op()]
-                kernel.indirect_vars = None
-                kernel.indirect_sizes = {}
-                kernel.args = MagicMock()
-                kernel.args.python_argdefs.return_value = (None, [])
-                kernel.spyre_kernel_args = []
-
-                with patch("torch_spyre._inductor.spyre_kernel.simplify_op_spec"):
-                    kernel.codegen_kernel()
+                kernel = _make_test_kernel()
+                kernel.check_op_specs()
 
                 mock_fmt.assert_not_called()
 
@@ -281,7 +265,6 @@ class TestBundleLogging:
                         kernel_name="test_kernel",
                         output_dir="/tmp/test",
                         specs=[op],
-                        use_symbols=False,
                     )
 
                 info_calls = mock_info.call_args_list

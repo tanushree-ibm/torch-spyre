@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# v1 model-ops: delete once the dashboard reads v2 capabilities
 """
 Reads the JSON produced by parse_model_ops_logs.py and batch-inserts the
 rows into two ClickHouse tables:
@@ -39,7 +40,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-import clickhouse_connect
+from spyre_clickhouse_ingest.client import get_client as _get_client
 
 # ---------------------------------------------------------------------------
 # ClickHouse DDL
@@ -127,6 +128,9 @@ CREATE TABLE IF NOT EXISTS model_ops_variants
     input_strides   String DEFAULT '[]',
     input_dtypes    String DEFAULT '[]',
 
+    -- Test tags from [TAGS = …] annotation in the GHA log
+    tags            String DEFAULT '',
+
     -- Timestamps
     triggered_at    DateTime64(3, 'UTC'),
     ingested_at     DateTime64(3, 'UTC')
@@ -142,16 +146,10 @@ SETTINGS index_granularity = 8192
 # ---------------------------------------------------------------------------
 
 
-def get_client():
-    return clickhouse_connect.get_client(
-        host=os.environ["CLICKHOUSE_HOST"],
-        port=int(os.environ.get("CLICKHOUSE_PORT", 443)),
-        user=os.environ.get("CLICKHOUSE_USER", "default"),
-        password=os.environ["CLICKHOUSE_PASS"],
-        database=os.environ.get("CLICKHOUSE_DB", "spyre"),
-        secure=True,
-        verify=False,
-    )
+def get_client(role: str = "writer"):
+    """This endpoint's certificate does not validate, hence verify=False -- the only reason this
+    wrapper exists rather than importing the shared factory directly."""
+    return _get_client(verify=False, role=role)
 
 
 def _parse_ts(ts_str: str) -> datetime:
@@ -213,17 +211,30 @@ def _make_id(*parts: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def ensure_tables(client) -> None:
+# ALTER statements to add new columns to existing tables (idempotent)
+_ALTER_VARIANTS_ADD_TAGS = """
+ALTER TABLE model_ops_variants
+    ADD COLUMN IF NOT EXISTS tags String DEFAULT ''
+"""
+
+
+def ensure_tables(schema_client) -> None:
     """
     Create both tables if they do not yet exist (idempotent).
     Existing tables — and their historical data — are left untouched so
     the dashboard can show regression trends across nightly builds.
+    Also runs idempotent ALTER TABLE migrations to add new columns.
     """
     print("[info] Ensuring tables exist (CREATE TABLE IF NOT EXISTS) ...")
-    client.command(_CREATE_SUITES_SQL)
+    schema_client.command(_CREATE_SUITES_SQL)
     print("[info]   model_ops_suites    — ok")
-    client.command(_CREATE_VARIANTS_SQL)
+    schema_client.command(_CREATE_VARIANTS_SQL)
     print("[info]   model_ops_variants  — ok")
+
+    # Migrations: add new columns to pre-existing tables (safe to run repeatedly)
+    print("[info] Running column migrations ...")
+    schema_client.command(_ALTER_VARIANTS_ADD_TAGS)
+    print("[info]   model_ops_variants.tags — ok")
     print()
 
 
@@ -278,6 +289,7 @@ VARIANT_COLS = [
     "input_shapes",
     "input_strides",
     "input_dtypes",
+    "tags",
     "triggered_at",
     "ingested_at",
 ]
@@ -384,6 +396,7 @@ def _build_variant_rows(
                 _jstr(v.get("input_shapes", [])),
                 _jstr(v.get("input_strides", [])),
                 _jstr(v.get("input_dtypes", [])),
+                _str(v.get("tags", "")),
                 triggered_at,
                 now,
             ]
@@ -491,7 +504,7 @@ def main() -> None:
     print("[info] Connected.\n")
 
     # ── Ensure tables exist (keeps historical data for regression views) ──────
-    ensure_tables(client)
+    ensure_tables(get_client(role="schema"))
 
     gha_run_id = _int(args.run_id)
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -534,17 +547,12 @@ def main() -> None:
         client.insert("model_ops_variants", all_variant_rows, column_names=VARIANT_COLS)
         print(f"[info]   model_ops_variants  — {len(all_variant_rows)} rows inserted")
 
-    # ── Verify counts ─────────────────────────────────────────────────────────
     n_s = client.query("SELECT count() FROM model_ops_suites").result_rows[0][0]
     n_v = client.query("SELECT count() FROM model_ops_variants").result_rows[0][0]
-
-    print("\n[info] ── Ingest complete ──────────────────────────────────────────")
+    print("\n[info] ── v1 ingest complete ───────────────────────────────────")
     print(f"[info]   model_ops_suites   : {n_s} rows")
     print(f"[info]   model_ops_variants : {n_v} rows")
     print(f"[info]   gha_run_id         : {gha_run_id}")
-    print(f"[info]   workflow           : {args.workflow}")
-    print(f"[info]   branch             : {args.branch}")
-    print(f"[info]   sha                : {args.sha[:12]}")
 
 
 if __name__ == "__main__":

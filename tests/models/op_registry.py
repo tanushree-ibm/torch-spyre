@@ -12,13 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
 
 from torch.testing._internal.opinfo.core import (  # noqa: F401
     SampleInput,
 )
+
+# Imported both as tests.models.op_registry (v1) and as top-level op_registry (v2).
+try:
+    from .op_numerics import assert_matmul_close, scaled_mm_reference
+except ImportError:
+    from op_numerics import assert_matmul_close, scaled_mm_reference  # type: ignore[no-redef]
 
 
 @dataclass(frozen=True)
@@ -36,12 +42,31 @@ class OpAdapter:
         fn: The actual callable to execute (e.g., torch.mul or a wrapper function)
         is_inplace: Whether this operation modifies tensors in-place
         pre: Optional preprocessing hook to normalize SampleInput before execution
+        arg_arrangements: Optional ElementArrangement name per positional arg
+            (input first) that the tensor must have on the device; None
+            entries, or args past the end, use the default placement
+        arg_host_dtypes: Optional dtype per positional arg (input first) the
+            tensor is cast to on the host before it is placed for the device
+            run; None entries, or args past the end, keep their dtype. The
+            reference still sees the original CPU tensor
+        reference: Optional CPU reference called with the CPU SampleInput in
+            place of fn; its result is what `compare` receives as reference
+        compare: Optional comparator(ref, got, *, case_name, description)
+            replacing the default atol/rtol comparison
+        uninitialized_output: Whether the output holds uninitialized memory (e.g.,
+            torch.empty_like). Its element values are non-deterministic, so only
+            tensor metadata (shape, dtype, layout, stride) is compared
     """
 
     name: str
     fn: Callable[..., Any]
     is_inplace: bool = False
     pre: Optional[Callable[[SampleInput], SampleInput]] = None
+    arg_arrangements: Optional[Tuple[Optional[str], ...]] = None
+    arg_host_dtypes: Optional[Tuple[Optional[torch.dtype], ...]] = None
+    reference: Optional[Callable[..., Any]] = None
+    compare: Optional[Callable[..., None]] = None
+    uninitialized_output: bool = False
 
 
 # -----------------------------
@@ -70,8 +95,12 @@ def lazy_torch(path: str) -> Callable[..., Any]:
 
 
 def _dropout_pre(sample: SampleInput) -> SampleInput:
-    # default deterministic behavior unless case overrides
-    sample.kwargs.setdefault("training", False)
+    # F.dropout signature: dropout(input, p=0.5, training=True, inplace=False)
+    # args[0]=p, args[1]=training, args[2]=inplace (when passed positionally).
+    # Only inject training=False via kwargs if it is NOT already provided positionally.
+    training_in_args = sample.args is not None and len(sample.args) >= 2
+    if not training_in_args:
+        sample.kwargs.setdefault("training", False)
     return sample
 
 
@@ -230,6 +259,39 @@ def _torch_floordiv(a, b):
     return torch.div(a, b, rounding_mode="floor")
 
 
+def _torch_ge(a, b):
+    return a.__ge__(b)
+
+
+def _tensor_truediv(x: torch.Tensor, other) -> torch.Tensor:
+    return x.__truediv__(other)
+
+
+def _tensor_clamp_(x: torch.Tensor, **kwargs) -> torch.Tensor:
+    return x.clamp_(**kwargs)
+
+
+def _grouped_mm_fallback(input: torch.Tensor, weight: torch.Tensor, offs=None):
+    """
+    Fallback for torch.ops.transformers.grouped_mm_fallback.
+    Performs a grouped matrix multiply: for each group g, computes
+    input[offs[g]:offs[g+1]] @ weight[g].T
+    Falls back to a loop over groups when the custom op is unavailable.
+    """
+    if hasattr(torch.ops, "transformers") and hasattr(
+        torch.ops.transformers, "grouped_mm_fallback"
+    ):
+        return torch.ops.transformers.grouped_mm_fallback(input, weight, offs=offs)
+    # CPU fallback: weight is (num_experts, out_features, in_features)
+    num_experts = weight.shape[0]
+    if offs is not None:
+        chunks = [input[offs[g] : offs[g + 1]] for g in range(num_experts)]
+    else:
+        chunks = input.chunk(num_experts, dim=0)
+    results = [chunk @ weight[g].T for g, chunk in enumerate(chunks)]
+    return torch.cat(results, dim=0)
+
+
 # -----------------------------
 # Special / internal wrappers
 # -----------------------------
@@ -245,6 +307,19 @@ def _aten_index(x, indices):
         return pkt.default(x, indices)
     # last resort: try calling packet itself
     return pkt(x, indices)
+
+
+def _scaled_mm_qfp8ch(mat1: torch.Tensor, mat2: torch.Tensor, **kwargs):
+    """aten._scaled_mm with mat1 quantized on the device, as the model does.
+
+    batchmatmulfp8 reads its activation in the element order qfp8ch writes,
+    which neither a STANDARD nor a QFP8CH host DMA reproduces. So mat1 comes
+    in as the FP16 image of the FP8 test input (FP8 -> FP16 is exact) and is
+    re-quantized here with a unit scale, which gives back the same FP8 values.
+    """
+    one = torch.ones(1, dtype=torch.float16, device=mat1.device)
+    mat1 = torch.ops.spyre.quantize_fp8_with_scale(mat1, one)
+    return torch.ops.aten._scaled_mm(mat1, mat2, **kwargs)
 
 
 def _scalar_tensor(val, *, dtype=None, device=None):
@@ -281,7 +356,14 @@ def _tensor_add_(x: torch.Tensor, other, alpha=1):
 
 
 def _tensor_and_(x: torch.Tensor, other):
-    return x.and_(other)
+    # Out-of-place: result = x & other (broadcasting allowed).
+    # The YAML cases model "result = result & mask(...)" which is not in-place
+    # when the shapes differ (e.g. scalar & [1,1,512,1] -> [1,1,512,1]).
+    return torch.bitwise_and(x, other)
+
+
+def _tensor_or_(x: torch.Tensor, other):
+    return torch.bitwise_or(x, other)
 
 
 def _tensor_copy_(x: torch.Tensor, source: torch.Tensor):
@@ -303,6 +385,14 @@ def _tensor_index_copy_(
     return x.index_copy_(dim, index, source)
 
 
+def _tensor_index_copy_reference(
+    x: torch.Tensor, dim: int, index: torch.Tensor, source: torch.Tensor
+):
+    # The traced model passes an int32 index for some index_copy_ calls, but
+    # aten's CPU index_copy_ only accepts a long index.
+    return x.index_copy_(dim, index.long(), source)
+
+
 # -----------------------------
 # OP_REGISTRY: unique ops only
 # -----------------------------
@@ -311,6 +401,7 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     "torch.chunk": OpAdapter("torch.chunk", torch.chunk),
     "torch.stack": OpAdapter("torch.stack", torch.stack),
     # Basic math / reductions
+    "torch.abs": OpAdapter("torch.abs", torch.abs),
     "torch.add": OpAdapter("torch.add", torch.add),
     "torch.Tensor.add": OpAdapter("torch.add", torch.add),
     "operator.__add__": OpAdapter("torch.add", torch.add),
@@ -328,6 +419,7 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     "torch.sum": OpAdapter("torch.sum", torch.sum),
     "torch.mean": OpAdapter("torch.mean", torch.mean),
     "torch.max": OpAdapter("torch.max", torch.max),
+    "torch.min": OpAdapter("torch.max", torch.min),
     "torch.softmax": OpAdapter("torch.softmax", torch.softmax),
     "torch.cumsum": OpAdapter("torch.cumsum", torch.cumsum),
     "torch.prod": OpAdapter("torch.prod", torch.prod),
@@ -339,6 +431,7 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     "torch.sigmoid": OpAdapter("torch.sigmoid", torch.sigmoid),
     "torch.sin": OpAdapter("torch.sin", torch.sin),
     "torch.cos": OpAdapter("torch.cos", torch.cos),
+    "torch.tanh": OpAdapter("torch.tanh", torch.tanh),
     "torch.clamp": OpAdapter("torch.clamp", torch.clamp),
     "torch.floor": OpAdapter("torch.floor", torch.floor),
     "torch.where": OpAdapter("torch.where", torch.where),
@@ -386,13 +479,17 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
         "_operator.setitem", _tensor_setitem_, is_inplace=True
     ),
     "torch.ops.aten.index": OpAdapter("torch.ops.aten.index", _aten_index),
-    # Scatter / copy / masking
+    # Gather / Scatter / copy / masking
+    "torch.gather": OpAdapter("torch.gather", torch.gather),
     "torch.scatter": OpAdapter("torch.scatter", torch.scatter),
     "torch.scatter_": OpAdapter("torch.scatter_", _tensor_scatter_, is_inplace=True),
     # "torch.scatter_": OpAdapter("torch.scatter_", torch.Tensor.scatter_, is_inplace=True),
     "torch.index_add": OpAdapter("torch.index_add", torch.index_add),
     "torch.index_copy_": OpAdapter(
-        "torch.index_copy_", _tensor_index_copy_, is_inplace=True
+        "torch.index_copy_",
+        _tensor_index_copy_,
+        is_inplace=True,
+        reference=_tensor_index_copy_reference,
     ),
     "torch.masked_fill": OpAdapter("torch.masked_fill", torch.masked_fill),
     "torch.masked_fill_": OpAdapter(
@@ -408,6 +505,9 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     "torch.ne": OpAdapter("torch.ne", _torch_ne),
     "torch.gt": OpAdapter("torch.gt", _torch_gt),
     "torch.logical_and": OpAdapter("torch.logical_and", torch.logical_and),
+    "torch.bitwise_and": OpAdapter("torch.bitwise_and", torch.bitwise_and),
+    "torch.bitwise_or": OpAdapter("torch.bitwise_or", torch.bitwise_or),
+    "torch.or_": OpAdapter("torch.or_", _tensor_or_),
     # Type/device conversions
     "torch.float": OpAdapter("torch.float", _tensor_float),
     "float": OpAdapter("torch.float", _tensor_float),
@@ -416,6 +516,28 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     "torch.to": OpAdapter("torch.to", _tensor_to),
     "torch.type_as": OpAdapter("torch.Tensor.type_as", torch.Tensor.type_as),
     # Creation
+    "torch.empty_like": OpAdapter(
+        "torch.empty_like", torch.empty_like, uninitialized_output=True
+    ),
+    "torch.full_like": OpAdapter("torch.full_like", torch.full_like),
+    "torch.ge": OpAdapter("torch.ge", _torch_ge),
+    "torch.histc": OpAdapter("torch.histc", torch.histc),
+    "torch.clamp_": OpAdapter("torch.clamp_", _tensor_clamp_, is_inplace=True),
+    "torch.Tensor.truediv": OpAdapter("torch.Tensor.truediv", _tensor_truediv),
+    "torch._grouped_mm": OpAdapter("torch._grouped_mm", torch._grouped_mm),
+    # The model quantizes the activation in-graph (qfp8ch) and feeds a QFP8WT
+    # KERNEL weight; the device run reproduces both (see _scaled_mm_qfp8ch).
+    "torch.ops.aten._scaled_mm": OpAdapter(
+        "torch.ops.aten._scaled_mm",
+        _scaled_mm_qfp8ch,
+        arg_arrangements=(None, "QFP8WT"),
+        arg_host_dtypes=(torch.float16, None),
+        reference=scaled_mm_reference,
+        compare=assert_matmul_close,
+    ),
+    "torch.ops.transformers.grouped_mm_fallback": OpAdapter(
+        "torch.ops.transformers.grouped_mm_fallback", _grouped_mm_fallback
+    ),
     "torch.zeros": OpAdapter("torch.zeros", torch.zeros),
     "torch.zeros_like": OpAdapter("torch.zeros_like", torch.zeros_like),
     "torch.ones": OpAdapter("torch.ones", torch.ones),
@@ -425,9 +547,10 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     "torch.new_ones": OpAdapter("torch.new_ones", _tensor_new_ones),
     "torch.full": OpAdapter("torch.full", torch.full),
     "torch.as_tensor": OpAdapter("torch.as_tensor", torch.as_tensor),
-    # Sort / Topk
+    # Sort / Topk / Argmax
     "torch.sort": OpAdapter("torch.sort", torch.sort),
     "torch.topk": OpAdapter("torch.topk", torch.topk),
+    "torch.argmax": OpAdapter("torch.argmax", torch.argmax),
     # normalization
     "torch.rms_norm": OpAdapter("torch.rms_norm", torch.rms_norm),
     # NNs / functionals (use F.* where appropriate)
@@ -451,6 +574,12 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     ),
     "torch.nn.functional.glu": OpAdapter(
         "torch.nn.functional.glu", torch.nn.functional.glu
+    ),
+    "torch.nn.functional.normalize": OpAdapter(
+        "torch.nn.functional.normalize", torch.nn.functional.normalize
+    ),
+    "torch.nn.functional.relu": OpAdapter(
+        "torch.nn.functional.relu", torch.nn.functional.relu
     ),
     "torch.nn.functional.silu": OpAdapter(
         "torch.nn.functional.silu", torch.nn.functional.silu
@@ -551,7 +680,7 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     ),
     # In-place add_ listed separately
     "torch.add_": OpAdapter("torch.add_", _tensor_add_, is_inplace=True),
-    "torch.and_": OpAdapter("torch.and_", _tensor_and_, is_inplace=True),
+    "torch.and_": OpAdapter("torch.and_", _tensor_and_),
     # "torch.add_": OpAdapter("torch.add_", torch.Tensor.add_, is_inplace=True),
 }
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# v1 model-ops: delete once the dashboard reads v2 capabilities
 """
 Parse raw GHA job logs produced by the model-ops-tests workflow and produce:
 
@@ -16,10 +17,10 @@ JSON output schema (array of objects)
   run_id              : GHA run ID string
   suite_name          : human-readable model suite (from filename)
   model_name          : config stem, e.g. "gpt-oss-20b"
-  yaml_file           : config filename, e.g. "gpt-oss-20b_spyre.yaml"
+  yaml_file           : config filename, e.g. "gpt-oss-20b.yaml"
   operation           : torch op name, e.g. "torch.mul"
-  classification      : "spyre_enabled" | "not_implemented" | "cpu_fallback"
-  test_name           : pytest node id, e.g. "test_model_ops_db_torch_mul__1_spyre_float16"
+  classification      : "spyre_enabled" | "spyre_failed" | "cpu_fallback"
+  test_name           : pytest node id, e.g. "test_model_ops_db_torch_mul__1_float16"
   status              : "XPASS" | "XFAIL" | "FALLBACK"
   input_shapes        : list[str] of per-tensor shape strings, e.g. ["[1,12,4096]"]
   input_strides       : list[str] of per-tensor stride strings
@@ -97,14 +98,32 @@ _RE_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 # TestLogAnalyzer patterns
 # ---------------------------------------------------------------------------
 
+# The suite is mandatory_success (#6937), so a case that works logs PASSED, not
+# XPASS, and a regression logs FAILED; only a case with a declared per-case
+# expectation still logs XFAIL. Both are read as the status they replace, so the
+# records keep the XPASS/XFAIL vocabulary the dashboard queries.
+_STATUS_ALIASES = {"PASSED": "XPASS", "FAILED": "XFAIL"}
+_STATUS_PATTERN = "XPASS|XFAIL|PASSED|FAILED"
+
+
+def _normalize_status(status: str) -> str:
+    return _STATUS_ALIASES.get(status, status)
+
+
 # GHA compact format (used in CI logs):
 #   "test_model_ops_v2.py::Class::test_name XPASS [TAGS...]  [N%]"
 #   Followed on subsequent lines by the [INPUT SHAPES] block.
 RE_TEST_INLINE = re.compile(
     r"test_model_ops_v2\.py::[^:]+::"
     r"(?P<test>test_model_ops_db_[\w]+)"
-    r"\s+(?P<status>XPASS|XFAIL)"
+    rf"\s+(?P<status>{_STATUS_PATTERN})"
 )
+
+# [TAGS = tag1 tag2 …] block on the test result line.
+# We only want the last token — the yaml test-case tag, which always starts
+# with "torch." (e.g. torch.lt.2, torch.sym_sum.3, torch.float.4).
+# Structure: model__x dtype__x op__x platform__x86_64 [modifier] <torch.op.N>
+RE_TAGS = re.compile(r"\[TAGS\s*=[^\]]*\s(?P<tag>torch\.[\w.]+)\s*\]")
 
 # GHA stall-watcher variant — the stall message interrupts the line so the
 # status appears on the NEXT line by itself:
@@ -123,21 +142,21 @@ RE_TEST_STALL = re.compile(
 RE_TEST_SEP_ONLY = re.compile(
     r"test_model_ops_v2\.py::[^:]+::"
     r"(?P<test>test_model_ops_db_[\w]+)"
-    r"(?!\s+(?:XPASS|XFAIL))"  # negative lookahead — no inline status
+    rf"(?!\s+(?:{_STATUS_PATTERN}))"  # negative lookahead — no inline status
 )
 
 # Standalone XPASS/XFAIL line (stall-watcher or legacy verbose)
-RE_XPASS_ALONE = re.compile(r"^XPASS\b")
-RE_XFAIL_ALONE = re.compile(r"^XFAIL\b")
+RE_XPASS_ALONE = re.compile(r"^(?:XPASS|PASSED)\b")
+RE_XFAIL_ALONE = re.compile(r"^(?:XFAIL|FAILED)\b")
 
-# Legacy: "Op: torch.mul | Test: test_model_ops_db_torch_mul__1_spyre_float16"
+# Legacy: "Op: torch.mul | Test: test_model_ops_db_torch_mul__1_float16"
 RE_OP_LINE = re.compile(
     r"Op:\s+(?P<op>[\w.]+)\s+\|\s+Test:\s+(?P<test>test_model_ops_db_[\w]+)"
 )
 
 # Legacy: XPASS / XFAIL on their own line
-RE_XPASS_LINE = re.compile(r"^\s*XPASS")
-RE_XFAIL_LINE = re.compile(r"^\s*XFAIL")
+RE_XPASS_LINE = re.compile(r"^\s*(?:XPASS|PASSED)")
+RE_XFAIL_LINE = re.compile(r"^\s*(?:XFAIL|FAILED)")
 
 # [INPUT SHAPES] section header (GHA format, appears AFTER the test+status line)
 RE_INPUT_SHAPES_HDR = re.compile(r"^\[INPUT SHAPES\]$")
@@ -263,17 +282,17 @@ def _op_from_test_name(test_name: str) -> str:
 
     Examples
     --------
-    test_model_ops_db_torch_mul__1_spyre_float16
+    test_model_ops_db_torch_mul__1_float16
         → torch.mul
-    test_model_ops_db_torch_Tensor_contiguous__49_spyre_float16
+    test_model_ops_db_torch_Tensor_contiguous__49_float16
         → torch.Tensor.contiguous
-    test_model_ops_db_torch_nn_functional_linear__23_spyre_float16
+    test_model_ops_db_torch_nn_functional_linear__23_float16
         → torch.nn.functional.linear
-    test_model_ops_db_torch___eq____43_spyre_int64
+    test_model_ops_db_torch___eq____43_int64
         → torch.__eq__
-    test_model_ops_db_torch__C__log_api_usage_once__16_spyre_float16
+    test_model_ops_db_torch__C__log_api_usage_once__16_float16
         → torch._C._log_api_usage_once
-    test_model_ops_db_torch_index_copy_out__43_spyre_float16
+    test_model_ops_db_torch_index_copy_out__43_float16
         → torch.index_copy_
     """
     # Strip known prefix
@@ -376,7 +395,8 @@ def _suite_from_filename(filename: str):
 
 def _yaml_file_from_model_name(model_name: str) -> str:
     """Best-effort guess at the yaml filename."""
-    # e.g. "gpt-oss-20b-spyre" → "gpt-oss-20b_spyre.yaml"
+    # e.g. "gpt-oss-20b" → "gpt-oss-20b.yaml"
+    # Note: should not meet the following case, but leave it for safety
     # Suite names ending in " Spyre" map to _spyre.yaml
     slug = re.sub(r"-spyre$", "_spyre", model_name)
     return f"{slug}.yaml"
@@ -450,6 +470,7 @@ class _TestLogAnalyzer:
         self._pending_test: str | None = None
         self._pending_op: str | None = None
         self._pending_status: str | None = None  # "XPASS" | "XFAIL"
+        self._pending_tags: str = ""
         self._in_shapes_block: bool = False  # inside [INPUT SHAPES]
 
         # Accumulated shape/stride/dtype/arg data for the pending record
@@ -463,6 +484,7 @@ class _TestLogAnalyzer:
         self._legacy_op: str | None = None
         self._legacy_test: str | None = None
         self._legacy_in_block: bool = False
+        self._legacy_tags: str = ""
 
     # ── public ────────────────────────────────────────────────────────────
 
@@ -491,7 +513,10 @@ class _TestLogAnalyzer:
             self._flush_pending()
             self._pending_test = m.group("test")
             self._pending_op = _op_from_test_name(self._pending_test)
-            self._pending_status = m.group("status")
+            self._pending_status = _normalize_status(m.group("status"))
+            # Extract the yaml tag from [TAGS = …] on the same line
+            mt = RE_TAGS.search(line)
+            self._pending_tags = mt.group("tag") if mt else ""
             self._in_shapes_block = False
             self._clear_shape_state()
             return
@@ -708,10 +733,12 @@ class _TestLogAnalyzer:
                 op=self._pending_op,
                 test=self._pending_test,
                 status=self._pending_status,
+                tags=self._pending_tags,
             )
         self._pending_test = None
         self._pending_op = None
         self._pending_status = None
+        self._pending_tags = ""
         self._in_shapes_block = False
         self._clear_shape_state()
 
@@ -722,13 +749,15 @@ class _TestLogAnalyzer:
                 op=self._legacy_op,
                 test=self._legacy_test,
                 status=status,
+                tags=self._legacy_tags,
             )
         self._legacy_op = None
         self._legacy_test = None
         self._legacy_in_block = False
+        self._legacy_tags = ""
         self._clear_shape_state()
 
-    def _store(self, op: str, test: str, status: str):
+    def _store(self, op: str, test: str, status: str, tags: str = ""):
         """Write the accumulated record into xpass_variants or xfail_variants."""
         # Apply normalization to operation name
         op = _normalize_op_name(op)
@@ -756,9 +785,7 @@ class _TestLogAnalyzer:
         key = f"{op}|{test}"
         record = {
             "operation": op,
-            "classification": "spyre_enabled"
-            if status == "XPASS"
-            else "not_implemented",
+            "classification": "spyre_enabled" if status == "XPASS" else "spyre_failed",
             "test_name": test,
             "input_shapes": shapes,
             "input_strides": strides,
@@ -766,6 +793,7 @@ class _TestLogAnalyzer:
             "arg_values": args,
             "target_shape": target_shape,
             "status": status,
+            "tags": tags,
         }
         if status == "XPASS":
             self.xpass_variants[key] = record
@@ -798,8 +826,10 @@ def _build_spyre_failed(
     xpass_variants: list[dict], xfail_variants: list[dict]
 ) -> list[dict]:
     """
-    Build the 'spyre_failed' section: operations that have BOTH xpass AND xfail
-    variants (partial support — some shapes work, some don't).
+    Build the 'spyre_failed' section: every operation that has at least one
+    xfail variant. This includes partial support (some shapes work, some don't)
+    and ops that only have xfail variants (formerly 'not_implemented'; those
+    now have xpass_count == 0).
 
     Special handling: If an operation appears in both spyre_enabled (xpass) and
     cpu_fallback, it should be moved entirely to cpu_fallback with all details.
@@ -811,10 +841,10 @@ def _build_spyre_failed(
     for v in xfail_variants:
         xfail_by_op[v["operation"]].append(v)
 
-    mixed_ops = set(xpass_by_op) & set(xfail_by_op)
+    failed_ops = set(xfail_by_op)
     result = []
-    for op_name in sorted(mixed_ops):
-        xp = xpass_by_op[op_name]
+    for op_name in sorted(failed_ops):
+        xp = xpass_by_op.get(op_name, [])
         xf = xfail_by_op[op_name]
         result.append(
             {
@@ -915,8 +945,9 @@ def parse_log_file(
     Implements the same priority logic as run_all_test.py:
     1. CPU fallback takes precedence - ops with fallback warnings are moved from
        spyre_enabled to cpu_fallback with full variant details
-    2. Operations in both XPASS and XFAIL are classified as spyre_failed
-    3. Remaining XPASS ops are spyre_enabled, XFAIL ops are not_implemented
+    2. Operations with any XFAIL variant (including XFAIL-only ops) are
+       classified as spyre_failed
+    3. Remaining XPASS ops are spyre_enabled;
     """
     raw_lines = text.splitlines()
 
@@ -965,13 +996,10 @@ def parse_log_file(
     # Update xpass_ops set after removal
     xpass_ops = {v["operation"] for v in xpass_list}
 
-    # PRIORITY 2: Derive spyre-failed (mixed): ops with both XPASS and XFAIL variants
-    # Remove those ops from the clean spyre_enabled / not_implemented groups
-    mixed_ops = {v["operation"] for v in xpass_list} & {
-        v["operation"] for v in xfail_list
-    }
-    pure_xpass = [v for v in xpass_list if v["operation"] not in mixed_ops]
-    pure_xfail = [v for v in xfail_list if v["operation"] not in mixed_ops]
+    # PRIORITY 2: Derive spyre-failed: every op with at least one XFAIL variant
+    # (mixed XPASS/XFAIL and XFAIL-only).
+    failed_ops = {v["operation"] for v in xfail_list}
+    pure_xpass = [v for v in xpass_list if v["operation"] not in failed_ops]
 
     # Build cpu_fallback list with full variant information (matching run_all_test.py format)
     cpu_fallback_list = []
@@ -1000,14 +1028,14 @@ def parse_log_file(
         "summary": {
             "total_tests": stats["tests_total"],
             "spyre_enabled_count": len({v["operation"] for v in pure_xpass}),
-            "not_implemented_count": len({v["operation"] for v in pure_xfail}),
+            "not_implemented_count": 0,
             "cpu_fallback_count": len(analyzer.fallback_ops),
-            "spyre_failed_count": len(mixed_ops),
+            "spyre_failed_count": len(failed_ops),
         },
         # Operations breakdown
         "operations": {
             "spyre_enabled": _group_by_operation(pure_xpass),
-            "not_implemented": _group_by_operation(pure_xfail),
+            "not_implemented": [],
             "cpu_fallback": cpu_fallback_list,
             "spyre_failed": _build_spyre_failed(xpass_list, xfail_list),
         },

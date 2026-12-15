@@ -15,8 +15,11 @@
  */
 #include "spyre_ccl.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <torch/csrc/distributed/c10d/Types.hpp>
 #include <unordered_map>
 #include <utility>
@@ -25,10 +28,41 @@
 #include "logging.h"
 #include "module.h"
 #include "spyre_allocator.h"
+#include "spyre_collective_utils.h"
+#include "spyre_composite_address.h"
 #include "spyre_stream.h"
+#include "spyre_tensor_impl.h"
 #include "types_mapping.h"
 
 namespace c10d {
+
+namespace {
+
+// Prove that physical element i has host storage offset i. Singleton device
+// dimensions do not affect the address, but every other dimension must have
+// the corresponding contiguous stride. This excludes tiled multi-row layouts
+// such as device_size=[2, 8, 64], stride_map=[64, 96, 1].
+bool can_borrow_linear_dl16_storage(const at::Tensor& tensor) {
+  if (tensor.is_neg() || tensor.is_conj()) {
+    return false;
+  }
+  const auto layout = spyre::get_spyre_tensor_layout(tensor);
+  if (layout.device_dtype != deeptools::DataFormats::SEN169_FP16 ||
+      layout.element_arrangement != spyre::ElementArrangement::STANDARD) {
+    return false;
+  }
+  int64_t stride = 1;
+  for (int i = static_cast<int>(layout.device_size.size()) - 1; i >= 0; --i) {
+    const auto size = layout.device_size[i];
+    if (size <= 0 || (size > 1 && layout.stride_map[i] != stride)) {
+      return false;
+    }
+    stride *= size;
+  }
+  return true;
+}
+
+}  // namespace
 
 /***********************************************
  * Wrapper Backend for the Sypre Collective Library
@@ -36,7 +70,8 @@ namespace c10d {
 SpyreCCLBackend::SpyreCCLBackend(const c10::intrusive_ptr<::c10d::Store>& store,
                                  int rank, int size)
     : Backend(rank, size), group_context_(nullptr) {
-  DEBUGINFO("# [Spyre CCL]: Constructor for ", getBackendName());
+  SPYRE_RUNTIME_DEBUG() << "# [Spyre CCL]: Constructor for "
+                        << getBackendName();
 
   /*
    * Start the communication library
@@ -44,8 +79,22 @@ SpyreCCLBackend::SpyreCCLBackend(const c10::intrusive_ptr<::c10d::Store>& store,
    */
   spyre_comms::initialize_library(spyre::GlobalRuntime::get(),
                                   spyre::getDefaultStreamRuntimeHandle());
+  library_ref_held_.store(true);
   group_context_ = spyre_comms::get_world_context();
   if (nullptr == group_context_) {
+    // The destructor will not run for a constructor that throws, so release
+    // the library reference here to avoid leaking the initialization.
+    try {
+      shutdown();
+    }
+    catch (const std::exception& e) {
+      SPYRE_RUNTIME_WARNING()
+          << "# [Spyre CCL]: shutdown failed in constructor: " << e.what();
+    }
+    catch (...) {
+      SPYRE_RUNTIME_WARNING()
+          << "# [Spyre CCL]: shutdown failed in constructor: unknown error";
+    }
     std::string _err_msg =
         "[" + getBackendName() + "]: Failed to capture the world context";
     throw std::runtime_error(_err_msg);
@@ -53,7 +102,26 @@ SpyreCCLBackend::SpyreCCLBackend(const c10::intrusive_ptr<::c10d::Store>& store,
 }
 
 SpyreCCLBackend::~SpyreCCLBackend() {
-  spyre_comms::finalize_library();
+  // Destructors must not throw; finalize_library() can (e.g. OOB barrier).
+  try {
+    shutdown();
+  }
+  catch (const std::exception& e) {
+    SPYRE_RUNTIME_WARNING()
+        << "# [Spyre CCL]: shutdown failed in destructor: " << e.what();
+  }
+  catch (...) {
+    SPYRE_RUNTIME_WARNING()
+        << "# [Spyre CCL]: shutdown failed in destructor: unknown error";
+  }
+}
+
+void SpyreCCLBackend::shutdown() {
+  // Release this backend's single reference exactly once, whether we get here
+  // from destroy_process_group() or from the destructor.
+  if (library_ref_held_.exchange(false)) {
+    spyre_comms::finalize_library();
+  }
 }
 
 /* **********************************************
@@ -318,20 +386,29 @@ convert_string_to_datatype_pair(const std::string& type_name) {
 
 spyre_comms::TensorInfo SpyreCCLBackend::getTensorInfo(
     const at::Tensor& input) {
-  std::vector<int64_t> shape;
-  if (input.dim() == 0) {
-    shape = {1};
-  } else {
-    for (const int64_t& element : input.sizes()) {
-      shape.push_back(element);
-    }
-  }
+  spyre::check_collective_storage(input);
   auto str_type = spyre::torchScalarToString[input.scalar_type()];
   const auto [sen_dtype_cpu, sen_dtype_dev] =
       convert_string_to_datatype_pair(str_type);
-  spyre_comms::TensorShape t_shape(shape);
-  spyre_comms::TensorInfo ti{sen_dtype_cpu, t_shape};
-  return ti;
+  auto dtype = sen_dtype_cpu;
+  if (input.scalar_type() == c10::ScalarType::BFloat16) {
+    // convert_string_to_datatype_pair("bfloat16") is {bfloat16, sen_fp16}.
+    // check_collective_storage verified that the borrowed bytes are DL16.
+    TORCH_INTERNAL_ASSERT(sen_dtype_dev ==
+                          spyre_comms::TensorDataTypeEnum::sen_fp16);
+    dtype = sen_dtype_dev;
+  }
+  const auto bytes =
+      spyre::get_device_size_in_bytes(spyre::get_spyre_tensor_layout(input));
+  const auto element_bytes = spyre_comms::DataTypeSizeBytes(dtype);
+  TORCH_CHECK(element_bytes > 0 && bytes % element_bytes == 0,
+              "Collective storage size is incompatible with its data type");
+  // The comms buffer is flat device storage, including stick padding. Count
+  // in the planner dtype's units so copy-only host/device width differences
+  // (for example int64) retain exactly the same byte coverage.
+  return spyre_comms::TensorInfo{
+      dtype,
+      spyre_comms::TensorShape({static_cast<int64_t>(bytes / element_bytes)})};
 }
 
 /**
@@ -348,12 +425,11 @@ void SpyreCCLBackend::prepare_tensor(const at::Tensor& input_tensor,
   spyre_comms::TensorInfo tensor_info = getTensorInfo(input_tensor);
   *output_tensor =
       spyre_comms::Tensor(tensor_info, input_tensor.storage().data_ptr().get());
-  // Update the data pointer on the object since it was eagerly allocated.
-  // composite_addr is a member of SharedOwnerCtx which is owned by the tensor's
-  // DataPtr; use the borrowing setter so spyre-comms never tries to delete it.
-  auto* ctx = static_cast<spyre::SharedOwnerCtx*>(
-      input_tensor.storage().data_ptr().get_context());
-  output_tensor->SetSpyreDeviceAddressBorrowed(&ctx->composite_addr);
+  // Update the data pointer on the object with a borrowed pointer to the
+  // tensor's flex::CompositeAddress; the borrowing setter ensures spyre-comms
+  // will never try to delete it.
+  output_tensor->SetSpyreDeviceAddressBorrowed(
+      spyre::get_composite_address(input_tensor));
 }
 
 /**
@@ -416,10 +492,6 @@ void SpyreCCLBackend::check_vector_tensor(
 c10::intrusive_ptr<Work> SpyreCCLBackend::allgather(
     std::vector<std::vector<at::Tensor>>& outputTensors,
     std::vector<at::Tensor>& inputTensors, const AllgatherOptions& opts) {
-  if (opts.asyncOp) {
-    throw SpyreCCLNotSupportedException(getBackendName(),
-                                        "asyncOp in allgather");
-  }
   if (static_cast<int>(outputTensors.size()) != 1) {
     std::string _err_msg =
         "[" + getBackendName() +
@@ -436,10 +508,18 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::allgather(
         " Actual: " + std::to_string(outputTensors.size());
     TORCH_CHECK(false, _err_msg);
   }
+  // check_single_tensor enforces logical contiguity here, before either the
+  // borrow or clone path. A linear base layout alone cannot validate a view's
+  // logical order (for example, a zero-offset slice with step 2).
   check_vector_tensor(inputTensors, 1, 1);
 
-  spyre_comms::Tensor input_tensor;
-  prepare_tensor(inputTensors[0], &input_tensor);
+  auto input = inputTensors[0];
+  spyre::check_collective_device(input);
+  const auto descriptor_numel =
+      c10::multiply_integers(spyre::get_spyre_tensor_sizes(input));
+  TORCH_INTERNAL_ASSERT(
+      descriptor_numel >= input.numel(),
+      "Collective input exceeds its device descriptor extent");
 
   std::vector<spyre_comms::Tensor> output_tensors;
   for (auto& outputTensor : outputTensors[0]) {
@@ -448,22 +528,60 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::allgather(
     output_tensors.push_back(output_tensor);
   }
 
+  bool borrow_prefix = false;
+  if (input.storage_offset() == 0 && descriptor_numel > input.numel()) {
+    const auto input_bytes =
+        spyre::get_device_size_in_bytes(spyre::get_spyre_tensor_layout(input));
+    const auto output_bytes = spyre::get_device_size_in_bytes(
+        spyre::get_spyre_tensor_layout(outputTensors[0][0]));
+    borrow_prefix =
+        (input.scalar_type() == c10::ScalarType::Half ||
+         input.scalar_type() == c10::ScalarType::BFloat16) &&
+        can_borrow_linear_dl16_storage(input) && output_bytes <= input_bytes &&
+        std::all_of(outputTensors[0].begin(), outputTensors[0].end(),
+                    [&](const at::Tensor& output) {
+                      return output.sizes() == input.sizes() &&
+                             output.scalar_type() == input.scalar_type() &&
+                             can_borrow_linear_dl16_storage(output) &&
+                             spyre::get_device_size_in_bytes(
+                                 spyre::get_spyre_tensor_layout(output)) ==
+                                 output_bytes;
+                    });
+    if (!borrow_prefix) {
+      // Tiled prefixes need materialization. This handles the logits
+      // allgather caller; mutating collectives would also need copy-back.
+      input = input.clone(at::MemoryFormat::Contiguous);
+    }
+  }
+  spyre_comms::Tensor input_tensor;
+  if (borrow_prefix) {
+    // Single-row logits are a linear device prefix. Limit the transfer to the
+    // output allocation, including its last stick's padding, without changing
+    // the input's descriptor or copying its data. Keep the original alive.
+    input_tensor =
+        spyre_comms::Tensor(spyre_comms::TensorInfo(output_tensors[0]),
+                            input.storage().data_ptr().get());
+    input_tensor.SetSpyreDeviceAddressBorrowed(
+        spyre::get_composite_address(input));
+  } else {
+    prepare_tensor(input, &input_tensor);
+  }
+
   c10::intrusive_ptr<SpyreCCLWork> work =
       c10::make_intrusive<SpyreCCLWork>(OpType::ALLGATHER);
+  work->input_tensor_ = input;
   work->work_schedule_ =
       group_context_->allgather(output_tensors, input_tensor);
   work->work_schedule_->start();
-  work->work_schedule_->wait();
+  if (!opts.asyncOp) {
+    work->wait();
+  }
   return work;
 }
 
 c10::intrusive_ptr<Work> SpyreCCLBackend::_allgather_base(
     at::Tensor& outputBuffer, at::Tensor& inputBuffer,
     const AllgatherOptions& opts) {
-  if (opts.asyncOp) {
-    throw SpyreCCLNotSupportedException(getBackendName(),
-                                        "asyncOp in _allgather_base");
-  }
   // Do not intend to support: It is deprecated
   // https://github.com/pytorch/pytorch/blob/62226611ded023ff1119b103ed3f540f75e38e9d/torch/csrc/distributed/c10d/Backend.hpp#L197-L209
   throw SpyreCCLNotSupportedException(getBackendName(), __func__);
@@ -471,15 +589,20 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::_allgather_base(
 
 c10::intrusive_ptr<Work> SpyreCCLBackend::allreduce(
     std::vector<at::Tensor>& tensors, const AllreduceOptions& opts) {
-  if (opts.asyncOp) {
-    throw SpyreCCLNotSupportedException(getBackendName(),
-                                        "asyncOp in allreduce");
-  }
   check_vector_tensor(tensors, 1, 1);
   if (opts.reduceOp != ReduceOp::SUM) {
     std::string _err_msg = "[" + getBackendName() +
                            "]: Allreduce only supports SUM operation." +
                            " Actual: " + std::to_string(opts.reduceOp);
+    TORCH_CHECK(false, _err_msg);
+  }
+  // FP16 and BF16 both use DL16 for device-side SUM.
+  if (tensors[0].scalar_type() != c10::ScalarType::Half &&
+      tensors[0].scalar_type() != c10::ScalarType::BFloat16) {
+    std::string _err_msg =
+        "[" + getBackendName() +
+        "]: Allreduce only supports float16 and bfloat16 tensors." +
+        " Actual: " + spyre::torchScalarToString[tensors[0].scalar_type()];
     TORCH_CHECK(false, _err_msg);
   }
 
@@ -491,16 +614,14 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::allreduce(
   work->work_schedule_ =
       group_context_->allreduce(tensor, convert_reduce_op_type(opts.reduceOp));
   work->work_schedule_->start();
-  work->work_schedule_->wait();
+  if (!opts.asyncOp) {
+    work->wait();
+  }
   return work;
 }
 
 c10::intrusive_ptr<Work> SpyreCCLBackend::allreduce_coalesced(
     std::vector<at::Tensor>& tensors, const AllreduceCoalescedOptions& opts) {
-  if (opts.asyncOp) {
-    throw SpyreCCLNotSupportedException(getBackendName(),
-                                        "asyncOp in allreduce_coalesced");
-  }
   // Do not intend to support: No public interface
   throw SpyreCCLNotSupportedException(getBackendName(), __func__);
 }
@@ -508,10 +629,6 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::allreduce_coalesced(
 c10::intrusive_ptr<Work> SpyreCCLBackend::alltoall(
     std::vector<at::Tensor>& outputTensors,
     std::vector<at::Tensor>& inputTensors, const AllToAllOptions& opts) {
-  if (opts.asyncOp) {
-    throw SpyreCCLNotSupportedException(getBackendName(),
-                                        "asyncOp in alltoall");
-  }
   throw SpyreCCLNotSupportedException(getBackendName(), __func__);
 }
 
@@ -519,31 +636,22 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::alltoall_base(
     at::Tensor& outputTensor, at::Tensor& inputTensor,
     std::vector<int64_t>& outputSplitSizes,
     std::vector<int64_t>& inputSplitSizes, const AllToAllOptions& opts) {
-  if (opts.asyncOp) {
-    throw SpyreCCLNotSupportedException(getBackendName(),
-                                        "asyncOp in alltoall_base");
-  }
   throw SpyreCCLNotSupportedException(getBackendName(), __func__);
 }
 
 c10::intrusive_ptr<Work> SpyreCCLBackend::barrier(const BarrierOptions& opts) {
-  if (opts.asyncOp) {
-    throw SpyreCCLNotSupportedException(getBackendName(), "asyncOp in barrier");
-  }
   c10::intrusive_ptr<SpyreCCLWork> work =
       c10::make_intrusive<SpyreCCLWork>(OpType::BARRIER);
   work->work_schedule_ = group_context_->barrier();
   work->work_schedule_->start();
-  work->work_schedule_->wait();
+  if (!opts.asyncOp) {
+    work->wait();
+  }
   return work;
 }
 
 c10::intrusive_ptr<Work> SpyreCCLBackend::broadcast(
     std::vector<at::Tensor>& tensors, const BroadcastOptions& opts) {
-  if (opts.asyncOp) {
-    throw SpyreCCLNotSupportedException(getBackendName(),
-                                        "asyncOp in broadcast");
-  }
   check_vector_tensor(tensors, 1, 1);
   c10::intrusive_ptr<SpyreCCLWork> work =
       c10::make_intrusive<SpyreCCLWork>(OpType::BROADCAST);
@@ -553,7 +661,9 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::broadcast(
 
   work->work_schedule_ = group_context_->broadcast(tensor, opts.rootRank);
   work->work_schedule_->start();
-  work->work_schedule_->wait();
+  if (!opts.asyncOp) {
+    work->wait();
+  }
 
   return work;
 }
@@ -561,9 +671,6 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::broadcast(
 c10::intrusive_ptr<Work> SpyreCCLBackend::gather(
     std::vector<std::vector<at::Tensor>>& outputTensors,
     std::vector<at::Tensor>& inputTensors, const GatherOptions& opts) {
-  if (opts.asyncOp) {
-    throw SpyreCCLNotSupportedException(getBackendName(), "asyncOp in gather");
-  }
   if (opts.rootRank == group_context_->getRank()) {
     if (static_cast<int>(outputTensors.size()) != 1) {
       std::string _err_msg =
@@ -601,20 +708,28 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::gather(
   work->work_schedule_ =
       group_context_->gather(output_tensors, input_tensor, opts.rootRank);
   work->work_schedule_->start();
-  work->work_schedule_->wait();
+  if (!opts.asyncOp) {
+    work->wait();
+  }
   return work;
 }
 
 c10::intrusive_ptr<Work> SpyreCCLBackend::reduce(
     std::vector<at::Tensor>& tensors, const ReduceOptions& opts) {
-  if (opts.asyncOp) {
-    throw SpyreCCLNotSupportedException(getBackendName(), "asyncOp in reduce");
-  }
   check_vector_tensor(tensors, 1, 1);
   if (opts.reduceOp != ReduceOp::SUM) {
     std::string _err_msg = "[" + getBackendName() +
                            "]: Reduce only supports SUM operation." +
                            " Actual: " + std::to_string(opts.reduceOp);
+    TORCH_CHECK(false, _err_msg);
+  }
+  // FP16 and BF16 both use DL16 for device-side SUM.
+  if (tensors[0].scalar_type() != c10::ScalarType::Half &&
+      tensors[0].scalar_type() != c10::ScalarType::BFloat16) {
+    std::string _err_msg =
+        "[" + getBackendName() +
+        "]: Reduce only supports float16 and bfloat16 tensors." +
+        " Actual: " + spyre::torchScalarToString[tensors[0].scalar_type()];
     TORCH_CHECK(false, _err_msg);
   }
 
@@ -626,7 +741,9 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::reduce(
   work->work_schedule_ = group_context_->reduce(
       tensor, convert_reduce_op_type(opts.reduceOp), opts.rootRank);
   work->work_schedule_->start();
-  work->work_schedule_->wait();
+  if (!opts.asyncOp) {
+    work->wait();
+  }
   return work;
 }
 
@@ -634,10 +751,6 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::reduce_scatter(
     std::vector<at::Tensor>& outputTensors,
     std::vector<std::vector<at::Tensor>>& inputTensors,
     const ReduceScatterOptions& opts) {
-  if (opts.asyncOp) {
-    throw SpyreCCLNotSupportedException(getBackendName(),
-                                        "asyncOp in reduce_scatter");
-  }
   throw SpyreCCLNotSupportedException(getBackendName(), __func__);
 }
 
@@ -645,14 +758,15 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::scatter(
     std::vector<at::Tensor>& outputTensors,
     std::vector<std::vector<at::Tensor>>& inputTensors,
     const ScatterOptions& opts) {
-  if (opts.asyncOp) {
-    throw SpyreCCLNotSupportedException(getBackendName(), "asyncOp in scatter");
-  }
   throw SpyreCCLNotSupportedException(getBackendName(), __func__);
 }
 
 c10::intrusive_ptr<Work> SpyreCCLBackend::send(std::vector<at::Tensor>& tensors,
                                                int dstRank, int tag) {
+  // NOTE: The c10d::Backend::send() signature carries no opts struct and
+  // therefore exposes no asyncOp flag.  We follow the same non-blocking
+  // submission pattern used by all collectives and leave completion control
+  // to the caller via Work::wait().
   check_vector_tensor(tensors, 1, 1);
 
   spyre_comms::Tensor tensor;
@@ -662,12 +776,15 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::send(std::vector<at::Tensor>& tensors,
       c10::make_intrusive<SpyreCCLWork>(OpType::SEND);
   work->work_schedule_ = group_context_->send(tensor, dstRank, tag);
   work->work_schedule_->start();
-  work->work_schedule_->wait();
   return work;
 }
 
 c10::intrusive_ptr<Work> SpyreCCLBackend::recv(std::vector<at::Tensor>& tensors,
                                                int srcRank, int tag) {
+  // NOTE: The c10d::Backend::recv() signature carries no opts struct and
+  // therefore exposes no asyncOp flag.  We follow the same non-blocking
+  // submission pattern used by all collectives and leave completion control
+  // to the caller via Work::wait().
   check_vector_tensor(tensors, 1, 1);
 
   spyre_comms::Tensor tensor;
@@ -677,7 +794,6 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::recv(std::vector<at::Tensor>& tensors,
       c10::make_intrusive<SpyreCCLWork>(OpType::RECV);
   work->work_schedule_ = group_context_->recv(tensor, srcRank, tag);
   work->work_schedule_->start();
-  work->work_schedule_->wait();
   return work;
 }
 
@@ -702,14 +818,72 @@ SpyreCCLWork::SpyreCCLWork(OpType opType)
           c10::ListType::create(c10::TensorType::get()))) {}
 
 bool SpyreCCLWork::isCompleted() {
-  return true;
+  if (work_schedule_ && !completed_) {
+    try {
+      completed_ = work_schedule_->query();
+    }
+    catch (...) {
+      exception_ = std::current_exception();
+      completed_ = true;
+      std::rethrow_exception(exception_);
+    }
+    // Resolve the future as soon as completion is first detected so that
+    // callers who poll isCompleted() rather than calling wait() still see
+    // a resolved future — matching the c10d::Work contract.
+    if (completed_ && !future_->completed()) {
+      future_->markCompleted(c10::IValue(std::vector<at::Tensor>{}));
+    }
+  }
+  return completed_;
 }
 
 bool SpyreCCLWork::isSuccess() const {
-  return true;
+  return exception_ == nullptr;
 }
 
 bool SpyreCCLWork::wait(std::chrono::milliseconds timeout) {
+  if (!work_schedule_ || completed_) {
+    // Already done; resolve the future if it hasn't been yet.
+    if (!future_->completed()) {
+      future_->markCompleted(c10::IValue(std::vector<at::Tensor>{}));
+    }
+    return true;
+  }
+
+  if (timeout == kUnsetTimeout || timeout == kNoTimeout) {
+    // No deadline: block until the device signals completion.
+    try {
+      work_schedule_->wait();
+    }
+    catch (...) {
+      exception_ = std::current_exception();
+      std::rethrow_exception(exception_);
+    }
+  } else {
+    // Timed wait: poll query() until completion or deadline, then throw on
+    // timeout to match the c10d::Work base-class contract.
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    try {
+      while (!work_schedule_->query()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+          TORCH_CHECK(false, "[SpyreCCL]: Operation timed out!");
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+      }
+    }
+    catch (...) {
+      exception_ = std::current_exception();
+      std::rethrow_exception(exception_);
+    }
+  }
+
+  completed_ = true;
+
+  // Resolve the future so any getFuture() chain-continuations are unblocked.
+  if (!future_->completed()) {
+    future_->markCompleted(c10::IValue(std::vector<at::Tensor>{}));
+  }
+
   return true;
 }
 

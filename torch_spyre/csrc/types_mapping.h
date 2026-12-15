@@ -21,12 +21,6 @@
 #include <module.h>
 #include <util/sendefs/sendefs.h>
 
-#ifdef USE_FLEX_NAMESPACE
-#include <flex/datatype/flex_datatype.hpp>
-namespace sendnn = flex;
-#else
-#include <sendnn/tensor/sendatatype.hpp>
-#endif
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -60,33 +54,68 @@ inline std::unordered_map<c10::ScalarType, std::string> torchScalarToString = {
     {c10::kQUInt2x4, "quint2x4"},
     {c10::ScalarType::Undefined, "undefined"}};
 
-inline std::pair<DataFormats, DataFormats> stringToDTDataFormatPair(
-    const std::string& type_name) {
+inline std::pair<deeptools::DataFormats, deeptools::DataFormats>
+stringToDTDataFormatPair(const std::string& type_name) {
   /* val-1 = type on CPU-side
    * val-2 = type on Spyre-side
    */
-  static const std::unordered_map<std::string,
-                                  std::pair<DataFormats, DataFormats>>
+  static const std::unordered_map<
+      std::string, std::pair<deeptools::DataFormats, deeptools::DataFormats>>
       type_map = {
-          {"float16", {DataFormats::IEEE_FP16, DataFormats::SEN169_FP16}},
-          {"float32", {DataFormats::IEEE_FP32, DataFormats::IEEE_FP32}},
-          {"int8", {DataFormats::SENINT8, DataFormats::SENINT8}},
-          {"int16", {DataFormats::SENINT16, DataFormats::SENINT16}},
-          {"int32", {DataFormats::IEEE_INT32, DataFormats::IEEE_INT32}},
-          {"int64", {DataFormats::IEEE_INT64, DataFormats::IEEE_INT32}},
-          {"bool", {DataFormats::BOOL, DataFormats::SEN169_FP16}},
-          {"bfloat16", {DataFormats::BFLOAT16, DataFormats::SEN169_FP16}},
-          {"quint8", {DataFormats::SENUINT32, DataFormats::SENUINT32}},
-          {"qint8", {DataFormats::SENINT8, DataFormats::SENINT8}},
-          {"quint4x2", {DataFormats::SENUINT2, DataFormats::SENUINT2}},
-          {"quint2x4", {DataFormats::SENUINT2, DataFormats::SENUINT2}},
-          {"uint8", {DataFormats::SENUINT32, DataFormats::SENUINT32}},
-          {"int4", {DataFormats::SENINT4, DataFormats::SENINT4}},
-          {"int2", {DataFormats::SENINT2, DataFormats::SENINT2}},
-          {"fp8_143", {DataFormats::SEN143_FP8, DataFormats::SEN143_FP8}},
-          {"fp8_152", {DataFormats::SEN152_FP8, DataFormats::SEN152_FP8}},
-          {"fp9_153", {DataFormats::SEN153_FP9, DataFormats::SEN153_FP9}},
-          {"int24", {DataFormats::SENINT24, DataFormats::SENINT24}},
+          {"float16",
+           {deeptools::DataFormats::IEEE_FP16,
+            deeptools::DataFormats::SEN169_FP16}},
+          {"float32",
+           {deeptools::DataFormats::IEEE_FP32,
+            deeptools::DataFormats::IEEE_FP32}},
+          {"int8",
+           {deeptools::DataFormats::SENINT8, deeptools::DataFormats::SENINT8}},
+          {"int16",
+           {deeptools::DataFormats::SENINT16,
+            deeptools::DataFormats::SENINT16}},
+          {"int32",
+           {deeptools::DataFormats::IEEE_INT32,
+            deeptools::DataFormats::IEEE_INT32}},
+          {"int64",
+           {deeptools::DataFormats::IEEE_INT64,
+            deeptools::DataFormats::IEEE_INT32}},
+          {"bool",
+           {deeptools::DataFormats::BOOL, deeptools::DataFormats::SEN169_FP16}},
+          {"bfloat16",
+           {deeptools::DataFormats::BFLOAT16,
+            deeptools::DataFormats::SEN169_FP16}},
+          {"quint8",
+           {deeptools::DataFormats::SENUINT32,
+            deeptools::DataFormats::SENUINT32}},
+          {"qint8",
+           {deeptools::DataFormats::SENINT8, deeptools::DataFormats::SENINT8}},
+          {"quint4x2",
+           {deeptools::DataFormats::SENUINT2,
+            deeptools::DataFormats::SENUINT2}},
+          {"quint2x4",
+           {deeptools::DataFormats::SENUINT2,
+            deeptools::DataFormats::SENUINT2}},
+          // 1-byte host leg matching PyTorch's storage; the device has no
+          // 1-byte unsigned format, so values live as SENUINT32 there.
+          {"uint8",
+           {deeptools::DataFormats::SENUINT8,
+            deeptools::DataFormats::SENUINT32}},
+          {"int4",
+           {deeptools::DataFormats::SENINT4, deeptools::DataFormats::SENINT4}},
+          {"int2",
+           {deeptools::DataFormats::SENINT2, deeptools::DataFormats::SENINT2}},
+          {"fp8_143",
+           {deeptools::DataFormats::SEN143_FP8,
+            deeptools::DataFormats::SEN143_FP8}},
+          {"fp8_152",
+           {deeptools::DataFormats::SEN152_FP8,
+            deeptools::DataFormats::SEN152_FP8}},
+          {"fp9_153",
+           {deeptools::DataFormats::SEN153_FP9,
+            deeptools::DataFormats::SEN153_FP9}},
+          {"int24",
+           {deeptools::DataFormats::SENINT24,
+            deeptools::DataFormats::SENINT24}},
           // Add more mappings as needed
       };
 
@@ -109,260 +138,21 @@ inline std::pair<DataFormats, DataFormats> stringToDTDataFormatPair(
     }
     return it->second;
   }
-  return {DataFormats::INVALID, DataFormats::INVALID};
+  return {deeptools::DataFormats::INVALID, deeptools::DataFormats::INVALID};
 }
 
-inline std::pair<sendnn::sen_datatype_enum, sendnn::sen_datatype_enum>
-stringToSenDatatypePair(const std::string& type_name) {
-  /* val-1 = type on CPU-side
-   * val-2 = type on Spyre-side
-   */
-  static const std::unordered_map<
-      std::string,
-      std::pair<sendnn::sen_datatype_enum, sendnn::sen_datatype_enum>>
-      type_map = {
-          // Boolean and string
-          {"bool",
-           {sendnn::sen_datatype_enum::boolean,
-            sendnn::sen_datatype_enum::sen_fp16}},
-          {"string",
-           {sendnn::sen_datatype_enum::string,
-            sendnn::sen_datatype_enum::string}},
-
-          // IEEE floats
-          {"fp8_143",
-           {sendnn::sen_datatype_enum::float8,
-            sendnn::sen_datatype_enum::sen_fp8}},
-          // TODO(tmhoangt): figure out why there is not FP8 variant specific in
-          // sen_datatype_enum
-          {"fp8_152",
-           {sendnn::sen_datatype_enum::float8,
-            sendnn::sen_datatype_enum::sen_fp8}},
-          {"float16",
-           {sendnn::sen_datatype_enum::float16,
-            sendnn::sen_datatype_enum::sen_fp16}},
-          {"float32",
-           {sendnn::sen_datatype_enum::float32,
-            sendnn::sen_datatype_enum::float32}},
-          {"float64",
-           {sendnn::sen_datatype_enum::float64,
-            sendnn::sen_datatype_enum::float64}},
-          {"float128",
-           {sendnn::sen_datatype_enum::float128,
-            sendnn::sen_datatype_enum::float128}},
-          {"float256",
-           {sendnn::sen_datatype_enum::float256,
-            sendnn::sen_datatype_enum::float256}},
-
-          // Decimal
-          {"decimal32",
-           {sendnn::sen_datatype_enum::decimal32,
-            sendnn::sen_datatype_enum::decimal32}},
-          {"decimal64",
-           {sendnn::sen_datatype_enum::decimal64,
-            sendnn::sen_datatype_enum::decimal64}},
-          {"decimal128",
-           {sendnn::sen_datatype_enum::decimal128,
-            sendnn::sen_datatype_enum::decimal128}},
-
-          // bfloat
-          {"bfloat16",
-           {sendnn::sen_datatype_enum::bfloat16,
-            sendnn::sen_datatype_enum::sen_fp16}},
-          {"bfloat16_compute",
-           {sendnn::sen_datatype_enum::bfloat16,
-            sendnn::sen_datatype_enum::float32}},
-
-          // Signed ints
-          {"int1",
-           {sendnn::sen_datatype_enum::int1,
-            sendnn::sen_datatype_enum::sen_int1}},
-          {"int2",
-           {sendnn::sen_datatype_enum::int2,
-            sendnn::sen_datatype_enum::sen_int2}},
-          {"int4",
-           {sendnn::sen_datatype_enum::int4,
-            sendnn::sen_datatype_enum::sen_int4}},
-          {"int8",
-           {sendnn::sen_datatype_enum::int8,
-            sendnn::sen_datatype_enum::sen_int8}},
-          {"int16",
-           {sendnn::sen_datatype_enum::int16,
-            sendnn::sen_datatype_enum::sen_int16}},
-          {"int32",
-           {sendnn::sen_datatype_enum::int32,
-            sendnn::sen_datatype_enum::sen_int32}},
-          {"int64",
-           {sendnn::sen_datatype_enum::int64,
-            sendnn::sen_datatype_enum::sen_int32}},
-
-          // Unsigned ints
-          {"uint1",
-           {sendnn::sen_datatype_enum::uint1,
-            sendnn::sen_datatype_enum::sen_uint1}},
-          {"uint2",
-           {sendnn::sen_datatype_enum::uint2,
-            sendnn::sen_datatype_enum::sen_uint2}},
-          {"uint4",
-           {sendnn::sen_datatype_enum::uint4,
-            sendnn::sen_datatype_enum::sen_uint4}},
-          {"uint8",
-           {sendnn::sen_datatype_enum::uint8,
-            sendnn::sen_datatype_enum::sen_uint8}},
-          {"uint16",
-           {sendnn::sen_datatype_enum::uint16,
-            sendnn::sen_datatype_enum::sen_uint16}},
-          {"uint32",
-           {sendnn::sen_datatype_enum::uint32,
-            sendnn::sen_datatype_enum::sen_uint32}},
-          {"uint64",
-           {sendnn::sen_datatype_enum::uint64,
-            sendnn::sen_datatype_enum::sen_uint32}},
-
-          // Quantized ints
-          {"qint1",
-           {sendnn::sen_datatype_enum::qint1,
-            sendnn::sen_datatype_enum::qint1}},
-          {"qint2",
-           {sendnn::sen_datatype_enum::qint2,
-            sendnn::sen_datatype_enum::qint2}},
-          {"qint4",
-           {sendnn::sen_datatype_enum::qint4,
-            sendnn::sen_datatype_enum::qint4}},
-          {"qint8",
-           {sendnn::sen_datatype_enum::qint8,
-            sendnn::sen_datatype_enum::qint8}},
-          {"qint16",
-           {sendnn::sen_datatype_enum::qint16,
-            sendnn::sen_datatype_enum::qint16}},
-          {"qint32",
-           {sendnn::sen_datatype_enum::qint32,
-            sendnn::sen_datatype_enum::qint32}},
-          {"qint64",
-           {sendnn::sen_datatype_enum::qint64,
-            sendnn::sen_datatype_enum::qint64}},
-
-          {"quint1",
-           {sendnn::sen_datatype_enum::quint1,
-            sendnn::sen_datatype_enum::quint1}},
-          {"quint2",
-           {sendnn::sen_datatype_enum::quint2,
-            sendnn::sen_datatype_enum::quint2}},
-          {"quint4",
-           {sendnn::sen_datatype_enum::quint4,
-            sendnn::sen_datatype_enum::quint4}},
-          {"quint8",
-           {sendnn::sen_datatype_enum::quint8,
-            sendnn::sen_datatype_enum::quint8}},
-          {"quint16",
-           {sendnn::sen_datatype_enum::quint16,
-            sendnn::sen_datatype_enum::quint16}},
-          {"quint32",
-           {sendnn::sen_datatype_enum::quint32,
-            sendnn::sen_datatype_enum::quint32}},
-          {"quint64",
-           {sendnn::sen_datatype_enum::quint64,
-            sendnn::sen_datatype_enum::quint64}},
-
-          // Complex
-          {"complex64",
-           {sendnn::sen_datatype_enum::complex64,
-            sendnn::sen_datatype_enum::complex64}},
-          {"complex128",
-           {sendnn::sen_datatype_enum::complex128,
-            sendnn::sen_datatype_enum::complex128}},
-
-          // Special
-          {"variant",
-           {sendnn::sen_datatype_enum::variant,
-            sendnn::sen_datatype_enum::variant}},
-          {"resource",
-           {sendnn::sen_datatype_enum::resource,
-            sendnn::sen_datatype_enum::resource}},
-
-          // Sentient types
-          {"sen_fp8",
-           {sendnn::sen_datatype_enum::sen_fp8,
-            sendnn::sen_datatype_enum::sen_fp8}},
-          {"sen_fp16",
-           {sendnn::sen_datatype_enum::sen_fp16,
-            sendnn::sen_datatype_enum::sen_fp16}},
-          {"sen_fp8_compute",
-           {sendnn::sen_datatype_enum::sen_fp8,
-            sendnn::sen_datatype_enum::float32}},
-          {"sen_fp16_compute",
-           {sendnn::sen_datatype_enum::sen_fp16,
-            sendnn::sen_datatype_enum::float32}},
-
-          {"sen_int1",
-           {sendnn::sen_datatype_enum::sen_int1,
-            sendnn::sen_datatype_enum::sen_int1}},
-          {"sen_int2",
-           {sendnn::sen_datatype_enum::sen_int2,
-            sendnn::sen_datatype_enum::sen_int2}},
-          {"sen_int4",
-           {sendnn::sen_datatype_enum::sen_int4,
-            sendnn::sen_datatype_enum::sen_int4}},
-          {"sen_int8",
-           {sendnn::sen_datatype_enum::sen_int8,
-            sendnn::sen_datatype_enum::sen_int8}},
-          {"sen_int16",
-           {sendnn::sen_datatype_enum::sen_int16,
-            sendnn::sen_datatype_enum::sen_int16}},
-          {"sen_int24",
-           {sendnn::sen_datatype_enum::sen_int24,
-            sendnn::sen_datatype_enum::sen_int24}},
-          {"sen_int32",
-           {sendnn::sen_datatype_enum::sen_int32,
-            sendnn::sen_datatype_enum::sen_int32}},
-          {"sen_int4_compute",
-           {sendnn::sen_datatype_enum::sen_int4,
-            sendnn::sen_datatype_enum::int32}},
-          {"sen_int8_compute",
-           {sendnn::sen_datatype_enum::sen_int8,
-            sendnn::sen_datatype_enum::int32}},
-
-          {"sen_uint1",
-           {sendnn::sen_datatype_enum::sen_uint1,
-            sendnn::sen_datatype_enum::sen_uint1}},
-          {"sen_uint2",
-           {sendnn::sen_datatype_enum::sen_uint2,
-            sendnn::sen_datatype_enum::sen_uint2}},
-          {"sen_uint4",
-           {sendnn::sen_datatype_enum::sen_uint4,
-            sendnn::sen_datatype_enum::sen_uint4}},
-          {"sen_uint8",
-           {sendnn::sen_datatype_enum::sen_uint8,
-            sendnn::sen_datatype_enum::sen_uint8}},
-          {"sen_uint16",
-           {sendnn::sen_datatype_enum::sen_uint16,
-            sendnn::sen_datatype_enum::sen_uint16}},
-          {"sen_uint24",
-           {sendnn::sen_datatype_enum::sen_uint24,
-            sendnn::sen_datatype_enum::sen_uint24}},
-          {"sen_uint32",
-           {sendnn::sen_datatype_enum::sen_uint32,
-            sendnn::sen_datatype_enum::sen_uint32}},
-      };
-
-  auto it = type_map.find(type_name);
-  if (it != type_map.end()) {
-    return it->second;
-  }
-  return {sendnn::sen_datatype_enum::dt_undef,
-          sendnn::sen_datatype_enum::dt_undef};
-}
 // Returns true if deeptools ConvertData_general_shuffle supports the given
-// (src, dst) DataFormats pair.  The set of supported pairs is derived from
-// the exhaustive if/else-if chain in
+// (src, dst) deeptools::DataFormats pair.  The set of supported pairs is
+// derived from the exhaustive if/else-if chain in
 // deeptools/spyrecode-host-functions/sendataconvert/sen_data_convert.cpp ::
 // ConvertData_general_shuffle.
-inline bool isDCIConversionSupported(DataFormats src, DataFormats dst) {
+inline bool isDCIConversionSupported(deeptools::DataFormats src,
+                                     deeptools::DataFormats dst) {
   // clang-format off
-  using DF = DataFormats;
+  using DF = deeptools::DataFormats;
   // Pairs listed as (src, dst) matching the order in
   // ConvertData_general_shuffle.
-  static const std::pair<DataFormats, DataFormats> kSupported[] = {
+  static const std::pair<DF, DF> kSupported[] = {
       {DF::IEEE_FP32,   DF::IEEE_FP32},
       {DF::SEN169_FP16, DF::IEEE_FP32},
       {DF::IEEE_FP16,   DF::IEEE_FP32},
@@ -384,6 +174,7 @@ inline bool isDCIConversionSupported(DataFormats src, DataFormats dst) {
       {DF::IEEE_FP32,   DF::SENUINT2},
       {DF::BOOL,        DF::SEN169_FP16},
       {DF::SEN169_FP16, DF::BOOL},
+      {DF::IEEE_FP32,   DF::BOOL},
       {DF::IEEE_INT64,  DF::SEN169_FP16},
       {DF::IEEE_FP16,   DF::SEN169_FP16},
       {DF::SEN169_FP16, DF::IEEE_FP16},
@@ -395,6 +186,8 @@ inline bool isDCIConversionSupported(DataFormats src, DataFormats dst) {
       {DF::SENUINT32,   DF::IEEE_INT64},
       {DF::IEEE_INT64,  DF::SENUINT32},
       {DF::SENUINT32,   DF::SENUINT32},
+      {DF::SENUINT8,    DF::SENUINT32},
+      {DF::SENUINT32,   DF::SENUINT8},
       {DF::SEN169_FP16, DF::IEEE_INT64},
       {DF::BFLOAT16,    DF::SEN169_FP16},
       {DF::SEN169_FP16, DF::BFLOAT16},
@@ -406,6 +199,33 @@ inline bool isDCIConversionSupported(DataFormats src, DataFormats dst) {
     }
   }
   return false;
+}
+
+// Bytes per element of a host DataFormat as deeptools' bounds check sees it
+// (elemBytesForBoundCheck); 0 for packed sub-byte formats.
+inline size_t hostFormatBytes(deeptools::DataFormats df) {
+  switch (df) {
+    case deeptools::DataFormats::IEEE_INT64:
+      return 8;
+    case deeptools::DataFormats::IEEE_FP32:
+    case deeptools::DataFormats::SENUINT32:
+    case deeptools::DataFormats::IEEE_INT32:
+      return 4;
+    case deeptools::DataFormats::BFLOAT16:
+    case deeptools::DataFormats::SEN169_FP16:
+    case deeptools::DataFormats::IEEE_FP16:
+    case deeptools::DataFormats::SENINT16:
+      return 2;
+    case deeptools::DataFormats::SENINT8:
+    case deeptools::DataFormats::SENUINT8:
+    case deeptools::DataFormats::SEN080_FP8:
+    case deeptools::DataFormats::SEN143_FP8:
+    case deeptools::DataFormats::SEN152_FP8:
+    case deeptools::DataFormats::BOOL:
+      return 1;
+    default:
+      return 0;  // sub-byte or unknown: no single byte width
+  }
 }
 
 inline std::pair<size_t, size_t> elementSize(const c10::ScalarType& dtype) {

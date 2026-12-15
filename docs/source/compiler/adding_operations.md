@@ -1,7 +1,19 @@
 # Spyre Inductor Operation Cookbook
 
-This document describe the common patterns used to define operations
+This document describes the common patterns used to define operations
 in the front-end compiler.
+
+:::{figure} ../_static/images/op-cookbook-patterns.svg
+:alt: Decision flow over the five operation-definition patterns: direct mapping to a SpyreOpFuncs method, Spyre decomposition, Spyre lowering, custom op, and custom op as a CPU fallback, each with its file and decorator.
+:width: 100%
+:align: center
+
+The operation-definition patterns, as a guide to which one to reach for. Each
+leaf names the file and the decorator or method it uses. The sections below
+describe each pattern in full. The cookbook also covers related conventions,
+such as modifying existing kernels and preserving provenance, that are not
+operation-definition patterns and are not shown here.
+:::
 
 ## Direct mapping from ATen to OpFunc
 
@@ -26,6 +38,10 @@ that are performed before the graph is lowered to loop level IR.
 
 We define Spyre-specific lowerings from ATen operations to Inductor's
 loop level IR in [lowering.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/lowering.py) using the `@register_spyre_lowering` decorator.
+
+See the [custom op example](https://github.com/torch-spyre/torch-spyre/blob/main/docs/source/user_guide/examples/custom_op.py) for a
+runnable script that defines a custom op and registers a Spyre lowering with
+`register_spyre_lowering`.
 
 ## Spyre-specific OpFuncs
 
@@ -67,11 +83,47 @@ Canonical examples are `spyre::max_dim_int64_fallback` and
 `spyre::min_dim_int64_fallback`, which fall back to CPU for int64 reductions
 while the fp16/fp32 cases run natively on Spyre via decomposition.
 
+## Extending finalized kernel schemas
+
+Profiler events identify a compiled kernel bundle by fingerprinting its
+finalized `OpSpec`, `TensorArg`, and `LoopSpec` records. Adding an operation
+that uses the existing fields requires no provenance-specific change. Changing
+one of these dataclass schemas, or introducing a new value type inside
+`op_info`, also changes the kernel-provenance contract.
+
+When adding, removing, or changing a finalized-schema field:
+
+1. Update the explicit field set and canonical representation in
+   [kernel_provenance.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/kernel_provenance.py).
+   Every field must be represented, or deliberately excluded with a comment
+   explaining why it cannot affect bundle identity.
+2. Bump `KERNEL_PROVENANCE_KEY_VERSION` if the canonical payload or its
+   meaning changes. Retain parsing support for every released event-name
+   version in `profiler_event.py`; do not reinterpret an existing version.
+3. Add determinism and differentiation tests in
+   [test_kernel_provenance.py](https://github.com/torch-spyre/torch-spyre/blob/main/tests/inductor/test_kernel_provenance.py).
+   Independently reconstructed equivalent specs must produce the same key, and
+   identity-relevant changes must produce different keys.
+4. Verify the generated-wrapper round trip because cached and fresh compiles
+   reconstruct specs before building the descriptor.
+
+The runtime schema check intentionally rejects unhandled dataclass drift.
+Descriptor construction then logs a warning and disables only the profiler
+join for that kernel; compilation continues rather than emitting a key with
+ambiguous meaning.
+
+`op_info` values must have a deterministic canonical representation.
+Currently supported values are `None`, booleans, integers, floats,
+strings, bytes, SymPy expressions, mappings, and non-string sequences composed
+from those types. Do not place process-local identities or volatile runtime
+state in a finalized spec. If a new value type is necessary, extend
+canonicalization and test equivalent independently constructed values.
+
 ## Modifying existing kernels: wrap, never reconstruct
 
 When a compiler pass needs to alter how an existing `ComputedBuffer` computes
 its values, always wrap the original `inner_fn` using a `WrapperHandler`
-subclass — never attempt to rebuild `inner_fn` from scratch.
+subclass, never rebuild `inner_fn` from scratch.
 
 **Why:** `inner_fn` index expressions are symbolic; they are bound to the
 specific `sympy` objects created during lowering. Rebuilding the function from
@@ -116,7 +168,7 @@ site has already been converted.
   when reconstructing a buffer's body. It forwards `operation_name`, provenance,
   and Spyre operation metadata.
 + `copy_op_metadata(src, dst)` in
-  [loop_info.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/loop_info.py)
+  [pass_utils.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/pass_utils.py)
   carries only Spyre operation metadata such as loop and layout annotations.
   Provenance is intentionally owned by the provenance helpers, not this
   metadata-copy channel.

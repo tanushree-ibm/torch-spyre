@@ -6,6 +6,8 @@ Pydantic models for the OOT PyTorch test framework YAML config.
 Used by oot_test_parsing.py to validate and parse the YAML config.
 """
 
+import builtins
+import importlib
 import logging
 import math
 import os
@@ -21,6 +23,7 @@ from .oot_test_constants import (
     DTYPE_STR_MAP,
     MODE_MANDATORY_SUCCESS,
     MODE_XFAIL,
+    MODE_XFAIL_STRICT,
     _VALID_DTYPE_STRINGS,
     _VALID_INIT_STRATEGIES,
     _VALID_TEST_MODES,
@@ -60,8 +63,9 @@ def _resolve_device_dtype(device_dtype_str: str):
 class InputInitArgs(BaseModel):
     """Optional extra arguments for tensor initialization strategies."""
 
-    low: int = 0  # randint: lower bound
-    high: Optional[int] = None  # randint: upper bound (required)
+    low: Union[int, float] = 0  # randint / uniform: lower bound
+    high: Optional[Union[int, float]] = None  # randint (required) / uniform: upper
+    total: Optional[int] = None  # cumsum_offsets: total (required)
     fill_value: Optional[float] = None  # full: fill value (required)
     path: Optional[str] = None  # file: path to .pt / .npy / .safetensors
     key: Optional[str] = None  # file: key within file (dict/.safetensors)
@@ -147,6 +151,36 @@ class InputTensorSpec(BaseModel):
     def validate_cross_fields(self) -> "InputTensorSpec":
         if self.init == "randint" and self.init_args.high is None:
             raise ValueError("init_args.high is required when init: randint")
+        if self.init == "randperm":
+            if self.init_args.high is None:
+                raise ValueError("init_args.high is required when init: randperm")
+            if not isinstance(self.init_args.low, int) or not isinstance(
+                self.init_args.high, int
+            ):
+                raise ValueError(
+                    f"randperm requires integer bounds, got low={self.init_args.low!r} high={self.init_args.high!r}"
+                )
+            if self.init_args.low >= self.init_args.high:
+                raise ValueError(
+                    f"randperm requires low < high, got low={self.init_args.low} high={self.init_args.high}"
+                )
+            if self.stride is not None:
+                needed = (
+                    self.storage_offset
+                    + sum((s - 1) * st for s, st in zip(self.shape, self.stride))
+                    + 1
+                    if self.shape
+                    else 1
+                )
+            else:
+                needed = self.storage_offset + math.prod(self.shape)
+            available = self.init_args.high - self.init_args.low
+            if needed > available:
+                raise ValueError(
+                    f"randperm requires needed elements ({needed}) <= high - low ({available})"
+                )
+        if self.init == "cumsum_offsets" and self.init_args.total is None:
+            raise ValueError("init_args.total is required when init: cumsum_offsets")
         if self.init == "full" and self.init_args.fill_value is None:
             raise ValueError("init_args.fill_value is required when init: full")
         if self.init == "file" and self.init_args.path is None:
@@ -159,6 +193,16 @@ class InputTensorSpec(BaseModel):
             raise ValueError(f"eye requires a square 2-D shape, got {self.shape}")
         if self.init == "xavier" and len(self.shape) < 2:
             raise ValueError(f"xavier requires 2-D or larger shape, got {self.shape}")
+        if self.init == "uniform":
+            if not self.resolved_dtype().is_floating_point:
+                raise ValueError(
+                    f"uniform requires a floating-point dtype, got {self.dtype!r}"
+                )
+            low, high = self._uniform_bounds()
+            if not low < high:
+                raise ValueError(
+                    f"uniform requires low < high, got low={low} high={high}"
+                )
         if self.stride is not None and len(self.stride) != len(self.shape):
             raise ValueError(
                 f"stride length {len(self.stride)} must match shape length {len(self.shape)}"
@@ -167,6 +211,54 @@ class InputTensorSpec(BaseModel):
 
     def resolved_dtype(self) -> torch.dtype:
         return _resolve_dtype_str(self.dtype)
+
+    def _uniform_bounds(self) -> tuple[float, float]:
+        """[low, high) for init: uniform; zero-mean [-1, 1) unless overridden."""
+        ia = self.init_args
+        low = float(ia.low) if "low" in ia.model_fields_set else -1.0
+        high = float(ia.high) if ia.high is not None else 1.0
+        return low, high
+
+    def _build_uniform(
+        self, *, seed: Optional[int], dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Build an init: uniform tensor.
+
+        Values are drawn from U[low, high) in float32 and rounded once to
+        `dtype`, so every floating dtype (float8 included) gets the same
+        distribution from the same seed. Unlike `rand` (U[0, 1)), the default
+        range is signed and zero-mean: with all-positive inputs a reduction
+        such as a matmul sums to nearly the same value under any permutation
+        of the reduced elements, which hides element-order and sign bugs.
+        Values are clamped to the dtype's finite range, as float8_e4m3fn has
+        no inf and an out-of-range cast would produce NaN.
+        """
+        low, high = self._uniform_bounds()
+        shape = list(self.shape)
+        strided = self.stride is not None or self.storage_offset != 0
+        if strided:
+            stride = (
+                self.stride
+                if self.stride is not None
+                else list(torch.empty(shape).stride())
+            )
+            offset = self.storage_offset
+            numel = offset + (
+                sum((s - 1) * st for s, st in zip(shape, stride)) + 1 if shape else 1
+            )
+        else:
+            numel = math.prod(shape)
+
+        with torch.random.fork_rng(devices=[]):
+            if seed is not None:
+                torch.manual_seed(int(seed))
+            flat = torch.empty(numel, dtype=torch.float32).uniform_(low, high)
+        finfo = torch.finfo(dtype)
+        flat = flat.clamp(finfo.min, finfo.max).to(dtype)
+
+        if strided:
+            return torch.as_strided(flat, shape, stride, offset)
+        return flat.view(shape)
 
     def _effective_dtype(self, dtype_override: Optional[torch.dtype]) -> torch.dtype:
         """Resolve the dtype to build this tensor with.
@@ -220,6 +312,7 @@ class InputTensorSpec(BaseModel):
             device_size=device_size,
             stride_map=stride_map,
             device_dtype=device_dtype,
+            valid_elements={(i,): device_size[i] for i in range(len(device_size))},
         )
         logger.debug("Layout created: %s", stl)
 
@@ -299,12 +392,31 @@ class InputTensorSpec(BaseModel):
         # Special cases that don't use make_tensor
         if init == "file":
             return self._load_from_file()
+        elif init == "uniform":
+            return self._build_uniform(seed=seed, dtype=dtype)
         elif init == "arange":
             return torch.arange(shape[0], dtype=dtype)
         elif init == "eye":
             return torch.eye(shape[0], dtype=dtype)
         elif init == "xavier":
             return torch.nn.init.xavier_uniform_(torch.empty(shape, dtype=dtype))
+        elif init == "cumsum_offsets":
+            # Group offsets for torch._grouped_mm: a non-decreasing cumulative
+            # partition of `total` rows over shape[0] groups, ending at `total`.
+            # Seeded here (rather than in the make_tensor block below) so the
+            # partition is identical for the CPU reference and the device run.
+            assert ia.total is not None  # enforced by validate_cross_fields
+            total = ia.total
+            with torch.random.fork_rng(devices=[]):
+                if seed is not None:
+                    torch.manual_seed(int(seed))
+                counts = torch.zeros(shape[0], dtype=dtype)
+                counts.scatter_add_(
+                    0,
+                    torch.randint(0, shape[0], (total,)),
+                    torch.ones(total, dtype=dtype),
+                )
+            return torch.cumsum(counts, dim=0, dtype=dtype)
         elif init == "full":
             return torch.full(shape, ia.fill_value, dtype=dtype)
         elif init == "zeros":
@@ -329,6 +441,8 @@ class InputTensorSpec(BaseModel):
                 t = make_tensor(
                     *shape, dtype=dtype, device="cpu", low=ia.low, high=ia.high
                 )
+            elif init == "randperm":
+                t = self._randperm_values(ia, math.prod(shape), dtype).reshape(shape)
             else:
                 raise ValueError(f"Unknown init strategy: {init!r}")
 
@@ -364,6 +478,8 @@ class InputTensorSpec(BaseModel):
                             needed, dtype=dtype, device="cpu", low=ia.low, high=ia.high
                         )
                     )
+                elif init == "randperm":
+                    backing.copy_(self._randperm_values(ia, needed, dtype))
             t = torch.as_strided(backing, shape, stride, offset)  # view created after
 
         return t
@@ -376,6 +492,9 @@ class InputTensorSpec(BaseModel):
         dtype = self._effective_dtype(dtype)
         init = self.init
         ia = self.init_args
+
+        if init == "uniform":
+            return self._build_uniform(seed=seed, dtype=dtype)
 
         with torch.random.fork_rng(devices=[]):
             if seed is not None:
@@ -391,6 +510,18 @@ class InputTensorSpec(BaseModel):
                 t = torch.ones(shape, dtype=dtype)
             elif init == "randint":
                 t = torch.randint(ia.low, ia.high, shape, dtype=dtype)
+            elif init == "randperm":
+                t = self._randperm_values(ia, math.prod(shape), dtype).reshape(shape)
+            elif init == "cumsum_offsets":
+                assert ia.total is not None  # enforced by validate_cross_fields
+                total = ia.total
+                counts = torch.zeros(shape[0], dtype=dtype)
+                counts.scatter_add_(
+                    0,
+                    torch.randint(0, shape[0], (total,)),
+                    torch.ones(total, dtype=dtype),
+                )
+                t = torch.cumsum(counts, dim=0, dtype=dtype)
             elif init == "arange":
                 t = torch.arange(shape[0], dtype=dtype)
             elif init == "eye":
@@ -416,8 +547,18 @@ class InputTensorSpec(BaseModel):
                     backing.copy_(torch.randn(needed, dtype=dtype))
                 elif init == "randint":
                     backing.copy_(torch.randint(ia.low, ia.high, [needed], dtype=dtype))
+                elif init == "randperm":
+                    backing.copy_(self._randperm_values(ia, needed, dtype))
 
         return t
+
+    @staticmethod
+    def _randperm_values(ia: InputInitArgs, n: int, dtype: torch.dtype) -> torch.Tensor:
+        """Distinct integer values in [low, high) of length n."""
+        assert ia.high is not None
+        low = int(ia.low)
+        high = int(ia.high)
+        return (torch.randperm(high - low)[:n] + low).to(dtype)
 
     def _load_from_file(self) -> torch.Tensor:
         """Load a tensor from disk (.pt, .npy, .safetensors)."""
@@ -534,9 +675,87 @@ class InputArgConfig(BaseModel):
         return self
 
 
+class InputArgModule(BaseModel):
+    """An ``nn.Module`` positional/keyword argument, built from its class + config.
+
+    For wrappers whose ``__init__`` takes a *live module* rather than a config.
+    An out-of-tree adapter may wrap an already-constructed upstream module to
+    adopt its submodules -- e.g. Spyre's ``StandardGQAAttention(attn)`` reuses an
+    HF attention's q/k/v/o projections -- and such a wrapper cannot be built from
+    a config spec alone: the inner module has to be constructed first, and a live
+    ``nn.Module`` is not expressible in YAML. ``py`` is no escape hatch either
+    (``_eval_py_literal`` permits only literals and ``slice(...)``).
+
+    The inner module is built by importing ``module_path`` and calling it with a
+    config resolved exactly like :class:`InputArgConfig` (``model_id`` preferred,
+    ``config_path`` + ``config_kwargs`` as the narrower fallback), plus
+    ``module_kwargs`` (e.g. ``layer_idx``). A module needing no config at all may
+    set neither and pass only ``module_kwargs``.
+
+    Weights are whatever the inner module's own ``__init__`` produces (fresh
+    init): this spec carries *shape*, not values. Put the dimensions the module
+    actually runs with in the config -- for a device that pads a dimension for
+    alignment, that means the padded value, not the checkpoint's.
+    """
+
+    module_path: str  # e.g. "transformers.models.granite...GraniteAttention"
+    config_path: Optional[str] = None
+    config_kwargs: Dict[str, Any] = {}
+    model_id: Optional[str] = None  # HF path/dir for AutoConfig.from_pretrained
+    config_overrides: Dict[str, Any] = {}  # applied via setattr after from_pretrained
+    module_kwargs: Dict[str, Any] = {}  # e.g. {"layer_idx": 0}
+
+    def config_arg(self) -> Optional["InputArgConfig"]:
+        """Return the config spec to build the inner module with, if any.
+
+        Reuses :class:`InputArgConfig` rather than duplicating its two
+        reconstruction strategies, so ``model_id`` / ``config_path`` behave
+        identically here and in a bare config arg.
+        """
+        if not self.model_id and not self.config_path:
+            return None
+        return InputArgConfig(
+            config_path=self.config_path,
+            config_kwargs=self.config_kwargs,
+            model_id=self.model_id,
+            config_overrides=self.config_overrides,
+        )
+
+
+class InputArgCache(BaseModel):
+    """A pre-populated KV cache argument (e.g. a decode-step ``past_key_values``).
+
+    A DecoderLayer's decode path runs
+    ``if past_key_values is not None: past_key_values.update(...)`` to append the
+    new token's K/V to the cached past, then attends over the whole span. To
+    reproduce that under a module test we must hand the layer a real ``Cache``
+    already primed with ``past_len`` tokens — a bare tensor list won't do, since
+    the layer calls ``.update()`` on it.
+
+    Built at runtime (see ``InputsEdits.resolved_kwargs``): construct
+    ``cache_path`` from ``config_path``/``config_kwargs`` + ``max_cache_len``,
+    then prime layer ``layer_idx`` with the ``key``/``value`` tensors via
+    ``update()`` so ``get_seq_length()`` reflects the past.
+    """
+
+    cache_path: str  # e.g. "transformers.cache_utils.StaticCache"
+    layer_idx: int
+    key: InputTensorSpec
+    value: InputTensorSpec
+    max_cache_len: Optional[int] = None
+    config_path: Optional[str] = None
+    config_kwargs: Dict[str, Any] = {}
+
+
 # Union type for a single element of edits.inputs.args
 InputArg = Union[
-    InputArgTensor, InputArgTensorList, InputArgConfig, InputArgValue, InputArgPy
+    InputArgTensor,
+    InputArgTensorList,
+    InputArgModule,
+    InputArgConfig,
+    InputArgCache,
+    InputArgValue,
+    InputArgPy,
 ]
 
 
@@ -550,7 +769,15 @@ def _parse_input_arg(raw: Any) -> InputArg:
     # Handle already-parsed InputArg objects (from YAML anchors/aliases)
     if isinstance(
         raw,
-        (InputArgTensor, InputArgTensorList, InputArgConfig, InputArgValue, InputArgPy),
+        (
+            InputArgTensor,
+            InputArgTensorList,
+            InputArgModule,
+            InputArgConfig,
+            InputArgCache,
+            InputArgValue,
+            InputArgPy,
+        ),
     ):
         return raw
 
@@ -562,6 +789,29 @@ def _parse_input_arg(raw: Any) -> InputArg:
     if "tensor_list" in keys:
         return InputArgTensorList(
             tensor_list=[InputTensorSpec(**t) for t in raw["tensor_list"]]
+        )
+    if "cache" in keys:
+        c = raw["cache"]
+        return InputArgCache(
+            cache_path=c["cache_path"],
+            layer_idx=c["layer_idx"],
+            key=InputTensorSpec(**c["key"]),
+            value=InputTensorSpec(**c["value"]),
+            max_cache_len=c.get("max_cache_len"),
+            config_path=c.get("config_path"),
+            config_kwargs=c.get("config_kwargs", {}) or {},
+        )
+    # Checked BEFORE the config keys: a module spec carries "module_path" AND
+    # (usually) "model_id"/"config_path", so the config branch would otherwise
+    # swallow it and build the bare config instead of the module.
+    if "module_path" in keys:
+        return InputArgModule(
+            module_path=raw["module_path"],
+            config_path=raw.get("config_path"),
+            config_kwargs=raw.get("config_kwargs", {}) or {},
+            model_id=raw.get("model_id"),
+            config_overrides=raw.get("config_overrides", {}) or {},
+            module_kwargs=raw.get("module_kwargs", {}) or {},
         )
     # A config arg is identified by either key: "model_id" (load full config via
     # AutoConfig.from_pretrained — no config_path required) or "config_path"
@@ -579,7 +829,8 @@ def _parse_input_arg(raw: Any) -> InputArg:
         return InputArgPy(py=raw["py"])
     raise ValueError(
         f"Each args element must contain exactly one of: "
-        f"tensor, tensor_list, config_path, model_id, value, py. Got keys: {keys}"
+        f"tensor, tensor_list, module_path, config_path, model_id, value, py. "
+        f"Got keys: {keys}"
     )
 
 
@@ -616,6 +867,32 @@ def _build_hf_config(arg: "InputArgConfig") -> Any:
         )
     config_cls = getattr(importlib.import_module(module_path), cls_name)
     return config_cls(**arg.config_kwargs)
+
+
+def _build_inner_module(arg: "InputArgModule") -> Any:
+    """Construct the inner ``nn.Module`` described by an :class:`InputArgModule`.
+
+    Shared by the positional (``build_cpu_args``) and keyword
+    (``resolved_kwargs``) resolution paths, mirroring
+    :func:`_build_hf_config`.
+
+    Built on CPU like every other arg; the caller relocates the assembled wrapper
+    to the test device afterwards. The module is left in whatever mode its
+    ``__init__`` chose -- the test harness sets train/eval on the outer wrapper.
+    """
+    import importlib
+
+    mod_path, _, cls_name = arg.module_path.rpartition(".")
+    if not mod_path:
+        raise ValueError(
+            f"Invalid module_path {arg.module_path!r}: expected "
+            f"'package.module.ClassName'"
+        )
+    inner_cls = getattr(importlib.import_module(mod_path), cls_name)
+
+    config_arg = arg.config_arg()
+    ctor_args = [] if config_arg is None else [_build_hf_config(config_arg)]
+    return inner_cls(*ctor_args, **arg.module_kwargs)
 
 
 def _dtypes_from_input_arg(arg: "InputArg") -> Set[torch.dtype]:
@@ -677,6 +954,74 @@ def _move_to_test_device(obj: Any, test_device: Optional[torch.device]) -> Any:
     return obj
 
 
+def _build_cache(
+    arg: "InputArgCache",
+    *,
+    seed: Optional[int],
+    test_device: Optional[torch.device] = None,
+) -> Any:
+    """Reconstruct a KV cache primed with past tokens from an ``InputArgCache``.
+
+    Builds the concrete cache class named by ``cache_path`` (e.g. StaticCache)
+    from ``config_path``/``config_kwargs`` + ``max_cache_len``, then primes layer
+    ``layer_idx`` by a single ``update()`` of the captured past K/V. After this
+    the cache reports ``get_seq_length() == past_len``, so a DecoderLayer's
+    decode forward runs the real ``past_key_values.update(...)`` branch and
+    attends over past + new token — the behaviour a bare tensor list can't
+    reproduce (the layer calls ``.update()`` on the cache object).
+
+    The captured ``key``/``value`` specs hold the populated slice
+    ``[B, num_kv_heads, past_len, head_dim]`` (not the full fixed allocation).
+
+    ``test_device`` places the cache's backing buffers on the target device.
+    A lazily-initialized layer cache (e.g. ``StaticLayer``) pins its ``device``
+    from the FIRST ``update()`` call's ``key_states``, so the priming K/V below
+    are moved to ``test_device`` BEFORE ``update()``. Without this the whole
+    cache stays on CPU, and the module-under-test's own (on-device) decode
+    ``update(key_states, ...)`` mixes an on-device tensor with a CPU cache
+    buffer -> a device-mismatch error inside the compiled region. ``None``
+    (CPU-target runs) leaves the priming tensors on CPU.
+    """
+    import importlib
+
+    # Resolve the cache class (e.g. transformers.cache_utils.StaticCache).
+    cache_module, _, cache_cls_name = arg.cache_path.rpartition(".")
+    if not cache_module:
+        raise ValueError(
+            f"Invalid cache_path {arg.cache_path!r}: expected "
+            f"'package.module.ClassName'"
+        )
+    cache_cls = getattr(importlib.import_module(cache_module), cache_cls_name)
+
+    # Build the model config the cache needs (StaticCache.__init__ requires one).
+    if not arg.config_path:
+        raise ValueError(
+            f"cache spec for {arg.cache_path!r} is missing config_path; "
+            f"regenerate the module config with a config-emitting generator."
+        )
+    cfg_module, _, cfg_cls_name = arg.config_path.rpartition(".")
+    config_cls = getattr(importlib.import_module(cfg_module), cfg_cls_name)
+    config = config_cls(**arg.config_kwargs)
+
+    # Build the past K/V tensors (populated slice) on CPU, then relocate to the
+    # test device so the cache pins its backing buffers there (see docstring).
+    key = _move_to_test_device(arg.key.build(seed=seed), test_device)
+    value = _move_to_test_device(
+        arg.value.build(seed=(None if seed is None else seed + 1)), test_device
+    )
+
+    # max_cache_len must cover the past; fall back to the captured past length.
+    past_len = key.shape[-2]
+    max_cache_len = arg.max_cache_len or past_len
+
+    cache = cache_cls(config=config, max_cache_len=max_cache_len)
+    # Prime the target layer's slot; update() appends and returns the full span.
+    # The device-placed key/value make a lazily-initialized layer pin its
+    # buffers on test_device, matching the on-device decode update() later.
+    cache.update(key, value, arg.layer_idx)
+    return cache
+
+
 class InputsEdits(BaseModel):
     """
     Per-test input specification (edits.inputs).
@@ -732,6 +1077,9 @@ class InputsEdits(BaseModel):
                 ]
                 cpu_args.append(_move_to_test_device(lst, test_device))
 
+            elif isinstance(arg, InputArgModule):
+                cpu_args.append(_build_inner_module(arg))
+
             elif isinstance(arg, InputArgConfig):
                 cpu_args.append(_build_hf_config(arg))
 
@@ -746,6 +1094,19 @@ class InputsEdits(BaseModel):
                         f"config so the constructor arg uses 'config_path' + "
                         f"'config_kwargs' instead of a bare '<config:...>' value."
                     )
+                # A dtype recorded as its repr (e.g. 'torch.bfloat16'). Left as
+                # a string it reaches the op as a positional arg and is
+                # misinterpreted -- x.to('torch.bfloat16') parses it as a
+                # DEVICE string and raises. kwargs already resolve dtypes;
+                # positional values get the same treatment. Gated on a known
+                # dtype name so device strings ('cpu', 'cuda:0') and any other
+                # 'torch.'-prefixed value fall through unchanged.
+                if (
+                    isinstance(val, str)
+                    and val.startswith("torch.")
+                    and val.removeprefix("torch.") in _VALID_DTYPE_STRINGS
+                ):
+                    val = _resolve_dtype_str(val)
                 if (
                     test_device is not None
                     and op_name == "torch.to"
@@ -765,6 +1126,10 @@ class InputsEdits(BaseModel):
                     except (ValueError, SyntaxError):
                         # If conversion fails, keep as string
                         pass
+                # slice(...) recorded as a string (e.g. 'slice(None, 1, None)');
+                # ast.literal_eval cannot parse it, so use the restricted evaluator.
+                elif isinstance(val, str) and val.startswith("slice("):
+                    val = _eval_py_literal(val)
                 # Tuples and lists are already valid Python values
                 elif isinstance(val, (tuple, list)):
                     pass
@@ -777,6 +1142,29 @@ class InputsEdits(BaseModel):
                 raise ValueError(f"Unknown InputArg type: {type(arg)}")
 
         return cpu_args
+
+    def resolved_device_args(
+        self,
+        *,
+        test_device: Optional[torch.device],
+        op_name: str = "",
+    ) -> Dict[int, Any]:
+        """Return {arg_index: test_device} for positional device args.
+
+        ``torch.to("cuda:0")`` names its destination positionally, so it takes
+        the same substitution ``resolved_kwargs`` rule 2 applies to a ``device``
+        kwarg. Only indices holding a device are returned, so callers can overlay
+        them onto CPU-built args without disturbing other values.
+        """
+        out: Dict[int, Any] = {}
+        if test_device is None or op_name != "torch.to":
+            return out
+        for i, raw in enumerate(self.args):
+            arg = _parse_input_arg(raw) if isinstance(raw, dict) else raw
+            val = getattr(arg, "value", None)
+            if isinstance(val, str) and "cuda" in val:
+                out[i] = test_device
+        return out
 
     def resolved_kwargs(
         self,
@@ -800,6 +1188,15 @@ class InputsEdits(BaseModel):
         as attention/rotary layers receive ``hidden_states`` / ``position_ids`` /
         ``position_embeddings`` as kwargs, so without this they would arrive as
         raw dicts (``'dict' object has no attribute 'shape'``).
+        ``tensor`` / ``tensor_list`` / ``config_path`` / ``model_id`` / ``cache``
+        / ``py`` — just like a positional arg. Those are built into real
+        tensors/objects here via the same ``_parse_input_arg`` path used for
+        positional args. Modules such as attention/rotary layers receive
+        ``hidden_states`` / ``position_ids`` / ``position_embeddings`` as kwargs,
+        so without this they would arrive as raw dicts (``'dict' object has no
+        attribute 'shape'``). A DecoderLayer additionally receives
+        ``past_key_values`` as a primed ``Cache`` (the ``cache`` spec) so its
+        decode path runs ``past_key_values.update(...)`` over real past tokens.
 
         For plain (non-spec) string values the resolution order is:
         1. dtype alias ("float16" / "torch.float16") -> torch.dtype via DTYPE_STR_MAP
@@ -807,7 +1204,10 @@ class InputsEdits(BaseModel):
         3. ast.literal_eval fallback                 -> Python literal (tuple, int, etc.)
         4. pass through as-is
 
-        None, bool, and numeric values pass through unchanged.
+        None, bool, and numeric values pass through unchanged. A scalar wrapped
+        in the ``{value: X}`` spec form (``position_ids: {value: null}``,
+        ``use_cache: {value: true}``) is unwrapped to bare ``X``, matching how
+        ``build_cpu_args`` treats the same spec positionally.
 
         A bare ``device_layout`` dict with no ``tensor`` wrapper isn't a shape
         _parse_input_arg understands (device_layout only exists nested inside
@@ -818,13 +1218,22 @@ class InputsEdits(BaseModel):
 
         # Tensor-spec dicts carry exactly one of these keys; anything else is a
         # plain scalar/dtype/device value handled by the string branch below.
-        _SPEC_KEYS = {"tensor", "tensor_list", "config_path", "model_id", "py"}
+        _SPEC_KEYS = {
+            "tensor",
+            "tensor_list",
+            "module_path",
+            "config_path",
+            "model_id",
+            "cache",
+            "py",
+            "value",
+        }
 
         out: Dict[str, Any] = {}
         for i, (k, v) in enumerate(self.kwargs.items()):
-            # Build tensor/tensor_list/config/py specs into real objects, mirroring
-            # build_cpu_args() for positional args. Use a per-key seed offset so
-            # distinct kwargs don't share identical random data.
+            # Build tensor/tensor_list/config/cache/py specs into real objects,
+            # mirroring build_cpu_args() for positional args. Use a per-key seed
+            # offset so distinct kwargs don't share identical random data.
             if isinstance(v, dict) and (set(v.keys()) & _SPEC_KEYS):
                 arg = _parse_input_arg(v)
                 inp_seed = None if seed is None else seed + 500000 + i * 131
@@ -840,10 +1249,28 @@ class InputsEdits(BaseModel):
                         for j, spec in enumerate(arg.tensor_list)
                     ]
                     out[k] = _move_to_test_device(lst, test_device)
+                elif isinstance(arg, InputArgModule):
+                    # Left on CPU: _move_to_test_device only relocates tensors
+                    # (an nn.Module passes through untouched), and the wrapper
+                    # that adopts this module is itself moved to the test device
+                    # by the harness, which carries the adopted submodules with
+                    # it.
+                    out[k] = _build_inner_module(arg)
                 elif isinstance(arg, InputArgConfig):
                     out[k] = _build_hf_config(arg)
+                elif isinstance(arg, InputArgCache):
+                    out[k] = _build_cache(arg, seed=inp_seed, test_device=test_device)
                 elif isinstance(arg, InputArgPy):
                     out[k] = _eval_py_literal(arg.py)
+                elif isinstance(arg, InputArgValue):
+                    # A plain scalar / None / bool wrapper, the kwarg spelling of
+                    # the positional {'value': X} form. Unwrapped here so that
+                    # e.g. ``position_ids: {value: null}`` reaches forward() as
+                    # None rather than as the literal dict {'value': None} --
+                    # which a module would take as a real (truthy) argument and
+                    # then fail on, or silently mis-handle in the case of
+                    # ``use_cache: {value: true}``.
+                    out[k] = arg.value
                 continue
 
             if isinstance(v, dict) and "device_layout" in v:
@@ -902,6 +1329,31 @@ class ModulesNamedItem(BaseModel):
     name: str
     module_path: Optional[str] = None  # Full import path (e.g., "torch.nn.Linear")
     description: Optional[str] = None
+
+    # When true, a device-side instance of this module has its parameters and
+    # buffers REALLOCATED with the device layout the production path uses,
+    # instead of a plain ``.to(device)``.
+    #
+    # Distinct from ``InputTensorSpec.device_layout``, which lays out a single
+    # *input* tensor from an explicit device_size/stride_map: this flag concerns
+    # the module's own *parameters*, whose layout the production code derives per
+    # tensor (on Spyre: row-major [1, 0] dim_order on 2-D matmul weights,
+    # embeddings excluded) rather than spelling out in YAML. Those rules live in
+    # the device backend's own code -- on Spyre,
+    # ``hf_adapters.hf_common.apply_spyre_layout_to_module`` -- so what the test
+    # allocates cannot drift from what production allocates.
+    #
+    # Consumed by the out-of-tree custom module tests; ignored on devices with no
+    # layout concept (e.g. CPU).
+    apply_device_layout: bool = False
+
+    # FP8 matmul support for the out-of-tree custom module tests, which interpret
+    # both; the framework only carries them. ``fp8_linears``: submodule paths
+    # (relative; "" = this module) production runs as FP8 linears. ``precision``:
+    # a per-module tolerance, as upstream's overrides are keyed by dtype only.
+    fp8_linears: List[str] = []
+    precision: Optional[Precision] = None
+
     sample_inputs_func: InputsEdits = InputsEdits()  # Legacy: forward inputs only
     constructor_inputs: Optional[InputsEdits] = None  # New: explicit constructor inputs
     forward_inputs: Optional[Union[InputsEdits, List[InputsEdits]]] = (
@@ -1020,12 +1472,76 @@ class ModulesNamedItem(BaseModel):
 
 
 class OpsNamedItem(BaseModel):
-    """A named item in an include list in an op"""
+    """A named item in an include list in an op.
+
+    One item is one test case (one op with one set of inputs), so `mode` is where
+    a known failure is declared, next to the inputs that fail. It overrides the
+    mode of the TestEntry the item sits in; None inherits it. An xfail must say
+    why: `reason` describes the failure as it reads today and cites an open
+    issue, and `raises` names the exception it must fail with, so any other
+    failure is a real failure.
+    """
 
     name: str
     description: Optional[str] = None
     tags: List[str] = []  # optional per-op tags
+    mode: Optional[str] = None
+    reason: Optional[str] = None
+    raises: Optional[str] = None
     sample_inputs_func: InputsEdits = InputsEdits()
+
+    @field_validator("mode")
+    @classmethod
+    def validate_mode(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v not in _VALID_TEST_MODES:
+            raise ValueError(
+                f"Invalid mode {v!r}. Valid values: {sorted(_VALID_TEST_MODES)}"
+            )
+        return v
+
+    @field_validator("raises")
+    @classmethod
+    def validate_raises(cls, v: Optional[str]) -> Optional[str]:
+        # Only the shape is checked here; resolved_raises() does the import.
+        if v is not None and not all(p.isidentifier() for p in v.split(".")):
+            raise ValueError(
+                f"Invalid raises {v!r}, expected an exception name such as "
+                f"'RuntimeError' or 'torch._inductor.exc.InductorError'"
+            )
+        return v
+
+    @model_validator(mode="after")
+    def validate_expectation(self) -> "OpsNamedItem":
+        if self.mode is None and (self.reason is not None or self.raises is not None):
+            raise ValueError(
+                f"op {self.name!r}: reason/raises only apply to a case that sets "
+                f"mode; add mode (e.g. xfail_strict) or drop them"
+            )
+        if self.mode in (MODE_XFAIL, MODE_XFAIL_STRICT) and not self.reason:
+            raise ValueError(
+                f"op {self.name!r}: mode {self.mode!r} needs a reason saying what "
+                f"fails today and citing an open issue"
+            )
+        return self
+
+    def resolved_raises(self) -> Optional[type]:
+        """Resolve `raises` to the exception class the case must fail with."""
+        if self.raises is None:
+            return None
+        module, _, attr = self.raises.rpartition(".")
+        try:
+            namespace: Any = importlib.import_module(module) if module else builtins
+            exc = getattr(namespace, attr)
+        except (ImportError, AttributeError) as e:
+            raise ValueError(
+                f"op {self.name!r}: raises {self.raises!r} does not name an "
+                f"importable exception: {type(e).__name__}: {e}"
+            ) from e
+        if not (isinstance(exc, type) and issubclass(exc, BaseException)):
+            raise ValueError(
+                f"op {self.name!r}: raises {self.raises!r} is not an exception type"
+            )
+        return exc
 
     def build_sample_input(
         self,
@@ -1044,7 +1560,9 @@ class OpsNamedItem(BaseModel):
             op_name=self.name,
             test_device=test_device,
         )
-        resolved_kw = self.sample_inputs_func.resolved_kwargs(test_device=test_device)
+        resolved_kw = self.sample_inputs_func.resolved_kwargs(
+            seed=seed, test_device=test_device
+        )
         inp = cpu_args[0] if cpu_args else None
         rest = tuple(cpu_args[1:]) if len(cpu_args) > 1 else ()
         return SampleInput(inp, args=rest, kwargs=resolved_kw)
@@ -1230,6 +1748,26 @@ class FileEntry(BaseModel):
 
     path: str
     unlisted_test_mode: str = MODE_XFAIL
+    # Not a real YAML field -- never set by a hand-written config. Populated
+    # by merge_yaml_configs() with the origin config's test_suite_config.labels
+    # so per-file labels survive a multi-config merge (which drops the
+    # top-level labels field, since it can't represent per-file provenance
+    # once files from different configs are combined). See
+    # OOTTestBase._load_test_suite_config(), which prefers this over
+    # test_suite_config.labels when non-empty.
+    labels: List[str] = []
+    # Not a real YAML field -- never set by a hand-written config. Populated
+    # by merge_yaml_configs() with the origin config's test_suite_config.global
+    # so each file keeps its own suite's global section in a multi-config
+    # merge. The merged document's top-level global is the UNION of every
+    # source config's lists (superset semantics), which silently widens
+    # supported_dtypes when suites with different dtype support are merged --
+    # e.g. an upstream-beta config (bfloat16/bool/float16/float32/int64)
+    # merged with a model-ops config (all dtypes, for reference comparison)
+    # stops skipping complex/float64/unsigned variants of the beta files
+    # (issues #7039/#7040). OOTTestBase._load_test_suite_config() prefers
+    # this over the merged top-level global when set.
+    suite_global: Optional["GlobalConfig"] = None
     tests: List[TestEntry] = []
 
     @field_validator("unlisted_test_mode")
@@ -1436,12 +1974,18 @@ class GlobalConfig(BaseModel):
         return {m.name: m for m in self.supported_modules}
 
 
+# FileEntry.suite_global is annotated as a forward reference because
+# GlobalConfig is defined below FileEntry. Rebuild now that GlobalConfig
+# exists so Pydantic can resolve and validate the field.
+FileEntry.model_rebuild()
+
+
 class TestsBlock(BaseModel):
     """Holds the inner YAML keys: files, global, and suite-level metadata."""
 
     files: List[FileEntry]
     global_config: GlobalConfig = GlobalConfig()
-    labels: List[str] = ["full"]
+    labels: List[str] = []
 
     @model_validator(mode="before")
     @classmethod

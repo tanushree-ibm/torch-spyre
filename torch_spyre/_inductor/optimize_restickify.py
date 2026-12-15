@@ -22,7 +22,6 @@ from typing import Any
 
 import sympy
 
-from . import config
 from .logging_utils import get_inductor_logger
 
 from torch._inductor.dependencies import MemoryDep
@@ -33,37 +32,54 @@ from torch._inductor.ir import (
     TensorBox,
 )
 from torch._inductor.virtualized import V
-from torch_spyre._C import SpyreTensorLayout
-from .pass_utils import compute_restickify_needed, device_coordinates, host_coordinates
+from torch_spyre._C import SpyreTensorLayout, get_device_size_in_bytes
+from .constants import (
+    RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT,
+    RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+    STAGGERED_EAS,
+)
+from .pass_utils import (
+    compute_restickify_needed,
+    compute_size1_restickify_target,
+    device_coordinates,
+    host_coordinates,
+)
 
 INF = math.inf
 
 logger = get_inductor_logger("optimize_restickify")
 
 
-class EdgeCostMap:
-    """Lazy cost table mapping (in_layout, target_layout) -> restick cost for one op input.
+def _weighted_device_bytes(stl: "SpyreTensorLayout") -> float:
+    """Device size of ``stl`` in bytes, weighted by its device dtype
+    (RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT)."""
+    return float(
+        get_device_size_in_bytes(stl)
+        * RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT[stl.device_dtype]
+    )
 
-    Entries are computed on demand by compute_restickify_needed. `dep` is the
-    MemoryDep for this input; it is not used locally but is forwarded to
-    compute_restickify_needed in pass_utils.
+
+class EdgeCostMap:
+    """Lazy cost table mapping (in_stl, out_stl) -> restick cost for one op input.
+
+    target_dep is the dep whose host layout drives the output target passed to
+    compute_restickify_needed. Entries are computed on demand and cached.
     """
 
     def __init__(
         self,
         dep: "MemoryDep",
         in_layouts: list,
-        target_layouts: list,
         target_dep: "MemoryDep",
         op,
+        forbidden_stick_sym: "sympy.Symbol | None" = None,
     ):
         self.dep = dep
         self._op = op
         self._in_layouts = in_layouts
-        self._target_layouts = target_layouts
         self._target_dep = target_dep
         self._dep_layout = V.graph.get_buffer(dep.name).get_layout()
-        self._target_dep_layout = V.graph.get_buffer(target_dep.name).get_layout()
+        self._forbidden_stick_sym = forbidden_stick_sym
 
         # _cost and _layout are parallel maps.
         # _cost stores the cost for a given in/target layout pair
@@ -80,12 +96,48 @@ class EdgeCostMap:
     # can raise instead of silently skipping.
     INFEASIBLE: "SpyreTensorLayout" = object()  # type: ignore[assignment]
 
+    def _size1_target_pairs_with_synthetic_output(
+        self,
+        in_stl: "SpyreTensorLayout",
+        tgt: "SpyreTensorLayout",
+        target_stl: "SpyreTensorLayout",
+    ) -> bool:
+        """Whether restickify ``in_stl`` to ``tgt`` may feed an output laid out as ``target_stl``.
+
+        A restickify target whose stick has no variable (a size-1 stick, one
+        element per stick) is only valid for an op whose output stick is
+        synthetic too, as topk's and prod's are when the stick var is reduced.
+        Paired with an output whose stick is a real dim it compiles but reads the
+        padded buffer in the wrong order: rows after the first (and, for a view,
+        the first as well) return wrong data (#5850). ``_topk_layouts`` and
+        ``_reduction_layouts`` never offer that pairing as a candidate, and this
+        check keeps a later change to a candidate set or to the target
+        construction from introducing it: such an edge is infeasible, not
+        trusted.
+
+        A size-1 target is built STANDARD, so from a staggered ``in_stl``
+        (DL16_TO_FP32, e.g. an fp16 -> fp32 cast on device) it would drop the
+        stagger and read wrong data (#5856). Such an edge is infeasible too. The
+        check is per ``in_stl`` because one candidate set can mix STANDARD and
+        staggered inputs while sharing the synthetic output.
+        """
+        tgt_stick = device_coordinates(tgt, self.dep, None)[-1]
+        if tgt_stick.free_symbols:
+            return True
+        if in_stl.element_arrangement in STAGGERED_EAS:
+            return False
+        out_stick = device_coordinates(target_stl, self._target_dep, None)[-1]
+        return not out_stick.free_symbols
+
     def _compute_and_cache_cost(
         self, in_stl: "SpyreTensorLayout", target_stl: "SpyreTensorLayout"
     ) -> None:
         """Populate _cost and _layout for (in_stl, target_stl).
 
-        Cost is 0 if stick-compatible, the input element count if restickifiable, or INF if infeasible.
+        Cost is 0 if stick-compatible, the larger of the input and restickify-target
+        device sizes in bytes, each weighted by its device dtype
+        (RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT; 32-bit formats cost 2x fp16 per byte)
+        if restickifiable, or INF if infeasible.
         _layout stores:
           None               — compatible, no restickify needed
           INFEASIBLE         — restickify needed but compute_restickify_target_layout returned None
@@ -94,6 +146,36 @@ class EdgeCostMap:
         needed, tgt = compute_restickify_needed(
             in_stl, self._dep_layout, self.dep, target_stl, self._target_dep, self._op
         )
+        if not needed and self._forbidden_stick_sym is not None:
+            stick_expr = device_coordinates(in_stl, self.dep, None)[-1]
+            if self._forbidden_stick_sym in stick_expr.free_symbols:
+                # Input stick contains a forbidden symbol (e.g. topk reduction
+                # var): invalid even though stick_compatible accepted it, because
+                # the output stick is synthetic (zero) and carries no input var.
+                # Restickify the input onto a size-1 dim to move the var off the
+                # stick. tgt must either move the stick off the forbidden symbol
+                # or stay None, which is INFEASIBLE below; a target whose stick
+                # still carries the symbol is rejected rather than trusted.
+                needed = True
+                if in_stl.device_dtype in RESTICKIFY_SUPPORTED_DEVICE_DTYPES:
+                    tgt = compute_size1_restickify_target(
+                        in_stl, self._dep_layout, self.dep, self._op
+                    )
+                    if (
+                        tgt is not None
+                        and self._forbidden_stick_sym
+                        in device_coordinates(tgt, self.dep, None)[-1].free_symbols
+                    ):
+                        tgt = None
+        if (
+            needed
+            and tgt is not None
+            and self._forbidden_stick_sym is not None
+            and not self._size1_target_pairs_with_synthetic_output(
+                in_stl, tgt, target_stl
+            )
+        ):
+            tgt = None
         if not needed:
             cost = 0.0
             self._layout[in_stl][target_stl] = None
@@ -101,7 +183,9 @@ class EdgeCostMap:
             cost = INF  # infeasible restickify
             self._layout[in_stl][target_stl] = EdgeCostMap.INFEASIBLE
         else:
-            cost = float(math.prod(in_stl.device_size))
+            # A restickify reads the input and writes the target, so the larger of
+            # the two bounds its cost: a padded target costs more than its input.
+            cost = max(_weighted_device_bytes(in_stl), _weighted_device_bytes(tgt))
             self._layout[in_stl][target_stl] = tgt
         self._cost[in_stl][target_stl] = cost
 
@@ -141,7 +225,7 @@ class RestickNodeCost(abc.ABC):
 
     @abc.abstractmethod
     def cost(
-        self, in_layouts: "list[SpyreTensorLayout]", out_stl: "SpyreTensorLayout"
+        self, in_layouts: "dict[str, SpyreTensorLayout]", out_stl: "SpyreTensorLayout"
     ) -> float: ...
 
     @abc.abstractmethod
@@ -176,34 +260,98 @@ class RestickNodeCost(abc.ABC):
 
 
 class AllSameNode(RestickNodeCost):
-    """Cost node for ops that require all inputs and the output to be stick compatible (eg pointwise ops)."""
+    """Cost node for ops that require all inputs and outputs to share the same stick layout.
+
+    Accepts multiple output deps via out_deps (e.g. mutation ops where two ops
+    write the same buffer). Restickify may only be inserted on input edges;
+    co-output edges enforce layout equality but never trigger restickify insertion.
+    """
 
     @classmethod
-    def from_args(cls, args, out_layouts, out_dep, op):
+    def from_args(
+        cls,
+        args,
+        out_layouts,
+        out_deps,
+        op,
+        forbidden_stick_sym: "sympy.Symbol | None" = None,
+    ):
+        """Build an AllSameNode from input PropArgs and output dep(s).
+
+        out_deps is either a single MemoryDep (normal ops) or a list whose first
+        entry is the primary output dep and whose remaining entries are co-output
+        MemoryDeps (e.g. the shared mutation buffer in copy_forced). Co-output deps
+        must agree on the same layout but are not eligible for restickify insertion.
+
+        forbidden_stick_sym: if set, any input whose stick expression contains this
+        symbol is treated as incompatible regardless of stick_compatible() — the
+        optimizer is forced to restickify or pick a different layout.
+        """
         assert out_layouts, "AllSameNode.from_args: out_layouts is empty"
-        edge_costs = [
-            EdgeCostMap(arg.dep, arg.layouts, out_layouts, out_dep, op) for arg in args
+        if not isinstance(out_deps, list):
+            out_deps = [out_deps]
+        out_dep = out_deps[0]  # reference output dep for stick-compatibility checks
+        co_output_deps = out_deps[1:]
+        input_edge_costs = [
+            EdgeCostMap(arg.dep, arg.layouts, out_dep, op, forbidden_stick_sym)
+            for arg in args
         ]
-        return cls(edge_costs)
+        output_edge_costs = [
+            EdgeCostMap(
+                dep,
+                # Always non-empty: SpyreEmptyFallback.layouts is set by the
+                # SpyreEmptyFallback branch in propagate_layouts before any
+                # mutation writer is processed (topo order guarantee). An empty
+                # list here would cause min_input_cost to return INF for all
+                # beam states with no useful error message.
+                getattr(V.graph.get_buffer(dep.name), "layouts", []),
+                out_dep,
+                op,
+            )
+            for dep in co_output_deps
+        ]
+        return cls(input_edge_costs, output_edge_costs)
+
+    def __init__(self, input_edge_costs: list, output_edge_costs: "list | None" = None):
+        super().__init__(input_edge_costs + (output_edge_costs or []))
+        self._input_edge_costs = input_edge_costs
+        self._output_edge_costs = output_edge_costs or []
 
     def cost(
-        self, in_layouts: "list[SpyreTensorLayout]", out_stl: "SpyreTensorLayout"
+        self, in_layouts: "dict[str, SpyreTensorLayout]", out_stl: "SpyreTensorLayout"
     ) -> float:
-        return sum(ec.cost(lk, out_stl) for ec, lk in zip(self.edge_costs, in_layouts))
+        input_cost = sum(
+            ec.cost(in_layouts[ec.dep.name], out_stl) for ec in self._input_edge_costs
+        )
+        if input_cost >= INF:
+            return INF
+        # Co-output edges: the shared buffer must have the exact same STL as this op's
+        # output. Any mismatch means two mutation ops write the same buffer with different
+        # layouts, which is always wrong — cost INF, not a restickify.
+        for ec in self._output_edge_costs:
+            lk = in_layouts.get(ec.dep.name)
+            if lk is not None and lk != out_stl:
+                return INF
+        return input_cost
 
     def required_input_stls(self, out_stl):
-        return [(ec, out_stl) for ec in self.edge_costs]
+        return [(ec, out_stl) for ec in self._input_edge_costs]
 
     def min_input_cost(self, dep_name, in_stl, out_stl):
         # next() takes the first match; if dep_name appears twice (x+x), both edges
         # are identical so the cost is the same either way.
-        ec = next(e for e in self.edge_costs if e.dep.name == dep_name)
+        # Co-output deps are not in _input_edge_costs; the DP may call us with one
+        # when it walks edge_costs, which includes co-output entries. Cost is 0: the
+        # co-output layout constraint is enforced in cost(), not here.
+        ec = next((e for e in self._input_edge_costs if e.dep.name == dep_name), None)
+        if ec is None:
+            return 0.0
         edge_c = ec.cost(in_stl, out_stl)
         if edge_c == INF:
             return INF
         other_ok = all(
             any(e.cost(other_c, out_stl) < INF for other_c in e._in_layouts)
-            for e in self.edge_costs
+            for e in self._input_edge_costs
             if e.dep.name != dep_name
         )
         return edge_c if other_ok else INF
@@ -217,54 +365,76 @@ class FixedInOutNode(RestickNodeCost):
         edge_costs,
         required_out_stl: "SpyreTensorLayout",
         required_in_stls: "list[SpyreTensorLayout]",
+        out_dep: "MemoryDep",
     ):
         super().__init__(edge_costs)
-        self.required_out_stl = required_out_stl  # output layout currently assigned
-        self.required_in_stls = (
-            required_in_stls  # each input must be stick-compatible with this layout
-        )
+        self.required_out_stl = required_out_stl
+        # Parallel to edge_costs by construction in from_args (both built from the
+        # same zip over args/req_stls). strict=True in min_input_cost asserts this.
+        self.required_in_stls = required_in_stls
+        self._out_dep = out_dep
+        self._out_host = V.graph.get_buffer(out_dep.name).get_layout()
 
     @classmethod
-    def from_args(cls, args, out_stl, req_stls, op):
+    def from_args(cls, args, out_stl, req_stls, op, out_dep):
         assert req_stls, "FixedInOutNode.from_args: req_stls is empty"
         edge_costs = [
-            EdgeCostMap(arg.dep, arg.layouts, [req], arg.dep, op)
+            EdgeCostMap(arg.dep, arg.layouts, arg.dep, op)
             for arg, req in zip(args, req_stls)
         ]
-        return cls(edge_costs, required_out_stl=out_stl, required_in_stls=req_stls)
+        return cls(
+            edge_costs,
+            required_out_stl=out_stl,
+            required_in_stls=req_stls,
+            out_dep=out_dep,
+        )
+
+    def _out_stick_compatible(self, out_stl: "SpyreTensorLayout") -> bool:
+        """True if out_stl is stick-compatible with required_out_stl."""
+        if out_stl == self.required_out_stl:
+            return True
+        needed, _ = compute_restickify_needed(
+            self.required_out_stl,
+            self._out_host,
+            self._out_dep,
+            out_stl,
+            self._out_dep,
+            None,
+        )
+        return not needed
 
     def cost(
-        self, in_layouts: "list[SpyreTensorLayout]", out_stl: "SpyreTensorLayout"
+        self, in_layouts: "dict[str, SpyreTensorLayout]", out_stl: "SpyreTensorLayout"
     ) -> float:
-        if out_stl != self.required_out_stl:
+        if not self._out_stick_compatible(out_stl):
             return INF
         return sum(
-            ec.cost(lk, rk)
-            for ec, lk, rk in zip(self.edge_costs, in_layouts, self.required_in_stls)
+            ec.cost(in_layouts[ec.dep.name], rk)
+            for ec, rk in zip(self.edge_costs, self.required_in_stls)
         )
 
     def required_input_stls(self, out_stl):
         return list(zip(self.edge_costs, self.required_in_stls))
 
     def min_input_cost(self, dep_name, in_stl, out_stl):
-        if out_stl != self.required_out_stl:
+        if not self._out_stick_compatible(out_stl):
             return INF
-        # Returns on first match. If dep_name appears twice (e.g. matmul(x, x)),
-        # the two positions may have different required_in_stls — this would return
-        # the wrong cost. All current FixedInOutNode ops require the same STL for
-        # both positions of a self-matmul, so this is safe today.
-        for ec, req in zip(self.edge_costs, self.required_in_stls):
-            if ec.dep.name == dep_name:
-                edge_c = ec.cost(in_stl, req)
-                if edge_c == INF:
-                    return INF
-                other_ok = all(
-                    any(e.cost(other_c, r) < INF for other_c in e._in_layouts)
-                    for e, r in zip(self.edge_costs, self.required_in_stls)
-                    if e.dep.name != dep_name
-                )
-                return edge_c if other_ok else INF
-        return INF
+        matching = [
+            (ec, req)
+            for ec, req in zip(self.edge_costs, self.required_in_stls, strict=True)
+            if ec.dep.name == dep_name
+        ]
+        if not matching:
+            return INF
+        costs = [ec.cost(in_stl, req) for ec, req in matching]
+        if any(c == INF for c in costs):
+            return INF
+        other_ok = all(
+            any(e.cost(other_c, req) < INF for other_c in e._in_layouts)
+            for e, req in zip(self.edge_costs, self.required_in_stls, strict=True)
+            if e.dep.name != dep_name
+        )
+        return sum(costs) if other_ok else INF
 
 
 class AnyInNode(RestickNodeCost):
@@ -279,7 +449,7 @@ class AnyInNode(RestickNodeCost):
         return cls(edge_costs=[])
 
     def cost(
-        self, in_layouts: "list[SpyreTensorLayout]", out_stl: "SpyreTensorLayout"
+        self, in_layouts: "dict[str, SpyreTensorLayout]", out_stl: "SpyreTensorLayout"
     ) -> float:
         return 0.0
 
@@ -365,67 +535,6 @@ def _no_feasible_layout_error(op) -> NotImplementedError:
     return NotImplementedError("\n".join(lines))
 
 
-def greedy_local_min_cost(operations: list) -> None:
-    """Greedy layout selection: process ops in topological order, picking the output layout with minimum local restick cost.
-
-    On cost ties, the first candidate layout (leftmost arg's stick) is chosen. Each op's chosen
-    layout is committed immediately so downstream ops can read it.
-    """
-
-    # Process graph inputs first so all upstreams have committed_stl.
-    # For now inputs are always a set of size 1, since we use it as it
-    # was transferred to device
-    for name in V.graph.graph_input_names:
-        tb = V.graph.graph_inputs[name]
-        if (
-            isinstance(tb, TensorBox)
-            and isinstance(tb.data, StorageBox)
-            and isinstance(tb.data.data, InputBuffer)
-            and hasattr(tb, "layouts")
-        ):
-            if not tb.layouts:
-                raise AssertionError(f"graph input {name} has empty layouts set")
-            stl = next(iter(tb.layouts))
-            tb.data.data.committed_stl = stl
-            tb.committed_stl = stl
-
-    for op in operations:
-        if not hasattr(op, "layouts"):
-            continue  # FallbackKernel and other unhandled op types
-
-        assert hasattr(op, "restick_cost_fn"), (
-            f"op {op.get_name()} has layouts but no restick_cost_fn"
-        )
-        cost_fn = op.restick_cost_fn
-
-        # Collect each input arg's committed layout (finalized by earlier topo iterations).
-        in_layouts = []
-        for dep in op.get_read_writes().reads:
-            if isinstance(dep, MemoryDep):
-                buf = V.graph.get_buffer(dep.name)
-                assert hasattr(buf, "committed_stl"), (
-                    f"buffer {dep.name} has no committed_stl — "
-                    "topological order violated or input not committed"
-                )
-                in_layouts.append(buf.committed_stl)
-
-        assert op.layouts, (
-            f"op {op.get_name()} has restick_cost_fn but no candidate output layouts"
-        )
-        out_stl = None
-        best_cost = float("inf")
-        for candidate_stl in op.layouts:
-            out_layout_cost = cost_fn.cost(in_layouts, candidate_stl)
-            if out_layout_cost < best_cost:
-                best_cost = out_layout_cost
-                out_stl = candidate_stl
-
-        if out_stl is None:
-            raise _no_feasible_layout_error(op)
-
-        op.committed_stl = out_stl
-
-
 # Global Stick Optimizer
 #
 # The global optimizer is a simple forward-propagation algorithm that tracks a frontier of possible
@@ -503,6 +612,61 @@ class Frontier:
             )
 
 
+def _reorder_any_in_nodes(operations: list) -> list:
+    """Move AnyInNode ops to just before their first consumer.
+
+    AnyInNode ops (e.g. SpyreEmptyFallback) have no inputs and impose no
+    upstream constraints. Committing their layout early causes speculative
+    branching that persists until their consumer is reached — potentially
+    across many beam steps, blowing up the state count. Moving them to just
+    before their first consumer means the branch is immediately resolved by
+    the consumer's cost function, eliminating the blowup.
+    """
+    # For each AnyInNode op, find the position of its first consumer.
+    to_move: dict[int, int] = {}  # old_pos -> insert_before_pos
+    for i, op in enumerate(operations):
+        if not hasattr(op, "layouts"):
+            continue
+        if not isinstance(op.restick_cost_fn, AnyInNode):
+            continue
+        name = op.get_name()
+        first_consumer_pos = None
+        for j, other in enumerate(operations):
+            if j <= i:
+                continue
+            if not hasattr(other, "layouts"):
+                continue
+            # NOTE: AnyInNode.edge_costs is always [], so an AnyInNode op can
+            # never appear as a consumer here. In practice SpyreEmptyFallback
+            # (the only current AnyInNode user) has no inputs and cannot consume
+            # another SpyreEmptyFallback, so chained AnyInNode ops cannot occur.
+            # If new AnyInNode users are added, generalize this into a dedicated
+            # reorder pass that handles chained AnyInNode ops.
+            # NOTE: This is O(k·n) where k is the number of AnyInNode ops.
+            # Since SpyreEmptyFallback buffers are rare, this is effectively O(n).
+            if any(ec.dep.name == name for ec in other.restick_cost_fn.edge_costs):
+                first_consumer_pos = j
+                break
+        if first_consumer_pos is not None and first_consumer_pos > i + 1:
+            to_move[i] = first_consumer_pos
+
+    if not to_move:
+        return operations
+
+    # Build reordered list: skip moved ops in original positions, insert at target.
+    moved_ops = {i: operations[i] for i in to_move}
+    result = []
+    for i, op in enumerate(operations):
+        if i in to_move:
+            continue
+        # Insert any ops whose target position is here (i.e. just before this op).
+        for old_pos, insert_before in sorted(to_move.items()):
+            if insert_before == i:
+                result.append(moved_ops[old_pos])
+        result.append(op)
+    return result
+
+
 def compute_future_min_cost(
     operations: list,
 ) -> dict:
@@ -521,11 +685,9 @@ def compute_future_min_cost(
     for op in operations:
         if not hasattr(op, "layouts"):
             continue
-        for dep in op.get_read_writes().reads:
-            if (
-                isinstance(dep, MemoryDep)
-                and op.get_name() not in downstream_seen[dep.name]
-            ):
+        for ec in op.restick_cost_fn.edge_costs:
+            dep = ec.dep
+            if op.get_name() not in downstream_seen[dep.name]:
                 downstream[dep.name].append(op)
                 downstream_seen[dep.name].add(op.get_name())
 
@@ -566,15 +728,17 @@ def compute_future_min_cost(
 def _compute_last_use(operations: list, step_of: "dict[str, int]") -> "dict[str, int]":
     """Return last_use[op_name] = step of its last consumer. Graph outputs are absent;
     callers use .get(name, -1) so absent entries never satisfy > current_step."""
+    # ``step_of`` is program order used as a decision order over layout choices,
+    # not as execution: it is not a runtime lifetime (AGENTS.md, "Loop questions").
     last_use: dict[str, int] = {}
     for op in operations:
         if not hasattr(op, "layouts"):
             continue
-        for dep in op.get_read_writes().reads:
-            if isinstance(dep, MemoryDep) and dep.name in step_of:
+        for ec in op.restick_cost_fn.edge_costs:
+            if ec.dep.name in step_of:
                 consumer_step = step_of[op.get_name()]
-                if last_use.get(dep.name, -1) < consumer_step:
-                    last_use[dep.name] = consumer_step
+                if last_use.get(ec.dep.name, -1) < consumer_step:
+                    last_use[ec.dep.name] = consumer_step
     return last_use
 
 
@@ -592,6 +756,16 @@ def beam_global_min_cost(operations: list) -> None:
 
     At the end, the best state's assignments are committed to the ops.
     """
+    operations = _reorder_any_in_nodes(operations)
+    # NOTE: compute_future_min_cost and _compute_last_use both iterate over
+    # op.restick_cost_fn.edge_costs, which on AllSameNode includes co-output
+    # EdgeCostMap entries (the SpyreEmptyFallback buffer dep). This means each
+    # mutation writer appears as a "downstream consumer" of the fallback in the
+    # future-cost and last-use maps. This is safe in practice: co-output edges
+    # have zero cost when STLs match, and SpyreEmptyFallback has all valid STLs
+    # as candidates, so the future-min-cost estimate is never pessimistic in a
+    # way that causes incorrect pruning. Last-use liveness is also correct — the
+    # fallback should stay live until its last writer.
     future_min_cost = compute_future_min_cost(operations)
 
     step_of: dict[str, int] = {}
@@ -648,12 +822,12 @@ def beam_global_min_cost(operations: list) -> None:
             f"op {op.get_name()} has layouts but no restick_cost_fn"
         )
         cost_fn = op.restick_cost_fn
-        deps = [dep for dep in op.get_read_writes().reads if isinstance(dep, MemoryDep)]
+        deps = [ec.dep for ec in op.restick_cost_fn.edge_costs]
 
         op_future = future_min_cost.get(op.get_name(), {})
         next_states = []
         for state in frontier.states:
-            in_layouts = [frontier.input_stl(state, dep.name) for dep in deps]
+            in_layouts = {dep.name: frontier.input_stl(state, dep.name) for dep in deps}
 
             for candidate_stl in op.layouts:
                 extra_cost = cost_fn.cost(in_layouts, candidate_stl)
@@ -670,6 +844,10 @@ def beam_global_min_cost(operations: list) -> None:
 
         # Liveness merge: keep only the lowest-lower_bound state per live-slot key.
         # Absent from last_use = graph output; treated as dead (cost already sunk).
+        # Co-output slots written by this op are kept live in the key so that states
+        # where those slots differ are not incorrectly merged: each expansion of this
+        # op writes co_output[i] = committed_stl, and we must preserve those distinct
+        # values across states until the beam can prune the dominated ones.
         live_indices = frozenset(
             i
             for i, name in enumerate(frontier.buf_names)
@@ -731,9 +909,5 @@ def beam_global_min_cost(operations: list) -> None:
 def optimize_restickify_locations(graph: GraphLowering) -> None:
     """Select restickify locations for all ops, minimizing total restickify cost."""
     operations = graph.operations
-    if config.global_stick_optimizer:
-        logger.info("optimizer: beam (global)")
-        beam_global_min_cost(operations)
-    else:
-        logger.info("optimizer: greedy (local)")
-        greedy_local_min_cost(operations)
+    logger.info("optimizer: beam (global)")
+    beam_global_min_cost(operations)

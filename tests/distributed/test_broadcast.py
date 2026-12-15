@@ -16,7 +16,20 @@ import torch
 import torch.distributed as dist
 import os
 import pytest
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    TestCase,
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+)
+
+from utils import (
+    _bfloat16_collective_expected,
+    _bfloat16_rank_input,
+    _collective_expected,
+    _collective_rank_input,
+    _native_bfloat16_tensor,
+)
 
 # Skip all tests if RANK is not defined, or WORLD_SIZE is not set or less than 2
 if "RANK" not in os.environ:
@@ -48,6 +61,7 @@ DEVICE = torch.device(f"spyre:{os.getenv('RANK', '0')}")
 C10D_BACKEND = "spyreccl"
 
 
+@instantiate_parametrized_tests
 class TestBroadcast(TestCase):
     @classmethod
     def setUpClass(cls):
@@ -74,7 +88,7 @@ class TestBroadcast(TestCase):
         if dist.is_initialized():
             dist.destroy_process_group()
 
-    def _test_broadcast_helper(self, shape, dtype, root, fill_value):
+    def _test_broadcast_helper(self, shape, dtype, root, fill_value, async_op=False):
         """
         Helper method to test broadcast with specific parameters.
 
@@ -83,6 +97,8 @@ class TestBroadcast(TestCase):
             dtype: Tensor data type
             root: Root rank for broadcast
             fill_value: Value to fill the tensor at root rank
+            async_op: If True, launch the collective asynchronously and call
+                      work.wait() before inspecting the result
         """
         # Create expected tensor (what all ranks should have after broadcast)
         expected_tensor = torch.zeros(shape, dtype=dtype)
@@ -99,15 +115,19 @@ class TestBroadcast(TestCase):
         x_device = x.to(DEVICE)
 
         # Broadcast from root rank
-        dist.broadcast(x_device, root)
+        work = dist.broadcast(x_device, root, async_op=async_op)
+
+        if async_op:
+            self.assertIsNotNone(work, "async_op=True must return a Work handle")
+            work.wait()
+            self.assertTrue(work.is_completed())
+        else:
+            self.assertIsNone(work, "async_op=False must return None")
 
         # Get result back to CPU for verification
         result = x_device.to("cpu")
 
         # Verify result matches expected tensor at ALL ranks (including root)
-        # print(f"Shape: {shape}")
-        # print(f"Expected {expected_tensor}")
-        # print(f"Got {result}")
         self.assertTrue(
             torch.allclose(result, expected_tensor, rtol=1e-5, atol=1e-5),
             f"Rank {self.comm_rank}: Broadcast result incorrect. "
@@ -195,6 +215,89 @@ class TestBroadcast(TestCase):
             self._test_broadcast_helper(
                 shape=(10,), dtype=torch.float32, root=invalid_root, fill_value=1.0
             )
+
+    def test_broadcast_from_rank_zero_float16_async(self):
+        """Test broadcast from rank 0 with float16 and async_op=True."""
+        self._test_broadcast_helper(
+            shape=(128,), dtype=torch.float16, root=0, fill_value=2.0, async_op=True
+        )
+
+    def test_broadcast_from_rank_zero_float32_async(self):
+        """Test broadcast from rank 0 with float32 and async_op=True."""
+        self._test_broadcast_helper(
+            shape=(256,), dtype=torch.float32, root=0, fill_value=3.5, async_op=True
+        )
+
+    def test_broadcast_from_non_zero_root_async(self):
+        """Test broadcast from a non-zero root rank with async_op=True."""
+        root_rank = 1 if self.comm_size > 1 else 0
+        self._test_broadcast_helper(
+            shape=(256,),
+            dtype=torch.float32,
+            root=root_rank,
+            fill_value=7.5,
+            async_op=True,
+        )
+
+    @parametrize("shape", [(128,), (4, 64), (4, 96)])
+    @parametrize("async_op", [False, True])
+    def test_broadcast_bfloat16(self, shape, async_op):
+        x = _bfloat16_rank_input(self.comm_rank, shape).to(DEVICE)
+        work = dist.broadcast(x, src=self.comm_size - 1, async_op=async_op)
+        if async_op:
+            self.assertIsNotNone(work)
+            work.wait()
+        else:
+            self.assertIsNone(work)
+        self.assertEqual(
+            x.cpu(),
+            _bfloat16_collective_expected("broadcast", shape, self.comm_size),
+            rtol=0,
+            atol=0,
+        )
+
+    @parametrize("async_op", [False, True])
+    def test_broadcast_float16_padded(self, async_op):
+        shape = (4, 96)
+        x = _collective_rank_input(self.comm_rank, shape, torch.float16).to(DEVICE)
+        work = dist.broadcast(x, src=self.comm_size - 1, async_op=async_op)
+        if async_op:
+            work.wait()
+        self.assertEqual(
+            x.cpu(),
+            _collective_expected("broadcast", shape, self.comm_size, torch.float16),
+            rtol=0,
+            atol=0,
+        )
+
+    def test_broadcast_bfloat16_rejects_non_dl16_storage(self):
+        x = _native_bfloat16_tensor(DEVICE)
+        with self.assertRaisesRegex(
+            RuntimeError, "BF16 collectives require DL16 device storage"
+        ):
+            dist.broadcast(x, src=0)
+
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize("async_op", [False, True])
+    @parametrize("last_rank", [False, True])
+    def test_broadcast_scalar(self, dtype, async_op, last_rank):
+        """A logical scalar still communicates its full padded device stick."""
+        root = self.comm_size - 1 if last_rank else 0
+        value = 2.0**20 if dtype == torch.bfloat16 else 16.0
+        expected = torch.tensor(value, dtype=dtype)
+        x = torch.tensor(value if self.comm_rank == root else -1.0, dtype=dtype).to(
+            DEVICE
+        )
+        work = dist.broadcast(x, src=root, async_op=async_op)
+        if async_op:
+            self.assertIsNotNone(work)
+            work.wait()
+            self.assertTrue(work.is_completed())
+        else:
+            self.assertIsNone(work)
+        result = x.cpu()
+        self.assertEqual(result.shape, torch.Size([]))
+        self.assertEqual(result, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

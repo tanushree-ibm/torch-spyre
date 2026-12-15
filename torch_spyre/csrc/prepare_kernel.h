@@ -17,18 +17,25 @@
 #pragma once
 
 #include <filesystem>  // NOLINT
+#include <flex/flex.hpp>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
-#include "flex/flex.hpp"
 #include "job_plan.h"
 #include "spyre_stream.h"
 
 namespace spyre {
+
+// flex's callback mirror and libaiupti's AIUpti_ActivityCompute::name are
+// assumed to have the same extent. The profiler-enabled build exercises both
+// sides of this transport contract.
+inline constexpr size_t kAIUptiActivityNameMaxBytes =
+    sizeof(flex::aiupti::AIUpti_ActivityCB::name) - 1;
 
 /**
  * @brief Builder class for constructing JobPlan from SpyreCode
@@ -45,8 +52,17 @@ class JobPlanBuilder {
    * @param spyrecode_dir Path to the SpyreCode directory
    * @param stream Optional stream to use for init transfers. If nullptr, uses
    * the current stream from getCurrentStream()
+   * @param profiler_event_name Optional bounded base name for profiler-visible
+   * compute events. A JobExecPlan step suffix is added to each compute command.
+   * @param sdsc_bundle_dir_prefix Prefix of the SDSC bundle directory:
+   * 16 characters on the cached path (first 16 of the base32-encoded SHA-256
+   * cache key), 8 hex characters on the no-cache/KTIR path (first 8 of the UUID
+   * prefix). Emitted as args.sdsc_bundle_dir_prefix in profiler traces. Empty
+   * string disables registration.
    */
-  JobPlanBuilder(const std::string& spyrecode_dir, const SpyreStream* stream);
+  JobPlanBuilder(const std::string& spyrecode_dir, const SpyreStream* stream,
+                 std::optional<std::string> profiler_event_name = std::nullopt,
+                 std::string sdsc_bundle_dir_prefix = {});
 
   /**
    * @brief Build the JobPlan
@@ -136,15 +152,33 @@ class JobPlanBuilder {
   nlohmann::json spyrecode_json_;
   /// Stream used for initialization transfers during preparation
   const SpyreStream stream_;
+  /// Optional compiler-generated base name for profiler-visible compute events
+  const std::optional<std::string> profiler_event_name_;
+  /// Prefix of the SDSC bundle directory: 16 characters on the cached path
+  /// (first 16 of the base32-encoded SHA-256 cache key), 8 hex characters on
+  /// the no-cache/KTIR path (first 8 of the UUID). Emitted in trace args
+  /// as sdsc_bundle_dir_prefix regardless of whether provenance is set.
+  const std::string sdsc_bundle_dir_prefix_;
   /// Device memory allocation for the job (set during preparation and moved to
   /// JobPlan in translation)
   std::vector<flex::CompositeAddress> job_allocation_;
+  /// dynamic allocation size
+  size_t dynamic_size_ = 0;
   /// Whether to bind inputs and outputs addresses for compute
   bool bind_io_addresses_;
 
-  std::unordered_map<std::string, HostBuffer> pinned_buffer_map_;
+  // Shared so a launch's DMA callbacks can keep a buffer alive past the
+  // JobPlan (see JobPlan::pinned_buffers).
+  std::unordered_map<std::string, std::shared_ptr<HostBuffer>>
+      pinned_buffer_map_;
 
   std::vector<std::string> inits_;
+
+  /// Distinct activity name bases of the compute steps translated so far.
+  /// Registered with sdsc_bundle_dir_prefix_ at the end of build() once the
+  /// JobPlan has been validated so a failed build leaves nothing in the
+  /// registry.
+  std::unordered_set<std::string> activity_name_bases_;
 
   /// Execute the job preparation plan (allocate + init transfers)
   void executeJobPreparationPlan();
@@ -164,8 +198,15 @@ class JobPlanBuilder {
   std::unique_ptr<JobPlanStep> translateComputeOnDevice(
       const nlohmann::json& cmd, size_t step_idx);
   /// Translate a ComputeOnHost command to a JobPlanStepHostCompute
+  /// NOTE: In production SpyreCode this is always merged with the adjacent
+  /// DataTransfer H2D via translateComputeOnHostWithH2D; this overload fires
+  /// only for isolated ComputeOnHost (test or error).
   std::unique_ptr<JobPlanStep> translateComputeOnHost(
       const nlohmann::json& cmd);
+  /// Translate a ComputeOnHost + adjacent DataTransfer-H2D pair into a single
+  /// JobPlanStepHostCompute that owns the device address and H2D launch.
+  std::unique_ptr<JobPlanStep> translateComputeOnHostWithH2D(
+      const nlohmann::json& hc_props, const nlohmann::json& h2d_props);
   /// Translate a DataTransfer command to a JobPlanStepH2D or JobPlanStepD2H
   std::unique_ptr<JobPlanStep> translateDataTransfer(const nlohmann::json& cmd);
 };
@@ -178,9 +219,26 @@ class JobPlanBuilder {
  * @param spyrecode_dir Path to the SpyreCode directory
  * @param stream Optional stream to use for init transfers. If nullptr, uses the
  * current stream from getCurrentStream()
+ * @param profiler_event_name Optional bounded base name for profiler-visible
+ * compute events. A JobExecPlan step suffix is added to each compute command.
+ * @param sdsc_bundle_dir_prefix Prefix of the SDSC bundle directory:
+ * 16 characters on the cached path (first 16 of the base32-encoded SHA-256
+ * cache key), 8 hex characters on the no-cache/KTIR path (first 8 of the UUID
+ * prefix). Emitted as args.sdsc_bundle_dir_prefix in profiler traces. Empty
+ * string disables registration.
  * @return Prepared JobPlan
  */
-std::unique_ptr<JobPlan> prepareKernel(const std::string& spyrecode_dir,
-                                       const SpyreStream* stream = nullptr);
+std::unique_ptr<JobPlan> prepareKernel(
+    const std::string& spyrecode_dir, const SpyreStream* stream = nullptr,
+    std::optional<std::string> profiler_event_name = std::nullopt,
+    std::string sdsc_bundle_dir_prefix = {});
+
+/**
+ * @brief Which host-compute input slots a correction's symbol definitions
+ * read, from a ComputeOnHost command's Hcm (its vdci.inputSym_ and
+ * vdci.variableDefs_). One entry per input slot. Empty when the metadata does
+ * not have that shape. Exposed for the host-only test of the loop-prefix gate.
+ */
+std::vector<bool> correctionReadsInputs(const nlohmann::json& hcm);
 
 }  // namespace spyre

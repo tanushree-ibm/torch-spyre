@@ -12,100 +12,85 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+import textwrap
 from typing import Optional
 
 import sympy
+import torch
 from torch._inductor.codegen.wrapper import (
     BufferLike,
     PythonWrapperCodegen,
     SubgraphPythonWrapperCodegen,
 )
+from torch._inductor import config, ir
+from torch._dynamo.utils import counters
 from torch._inductor.ir import GraphPartitionSignature
-from torch._inductor.utils import ValueWithLineMap
 from torch._inductor.virtualized import V
 from torch._inductor.sizevars import SizeVarAllocator
 
+from . import config as spyre_config
+from .device_agnostic import DEVICE_VAR, HEADER_LINE, device_expr
+from .errors import Unsupported
 from .ir import FixedTiledLayout
-from .constants import SEGMENT_SIZE
+from .reserved_dims_contract import output_reserved_dims
+from .sharded_hbm import placement_of
+
+# The wrapper header imports that the generated async_compile.sdsc(...) /
+# .ktir(...) kernel definitions evaluate their OpSpec source text against.
+SPYRE_WRAPPER_IMPORTS = """
+                from torch_spyre._inductor.op_spec import wrapper_sympify as sympify
+                from torch_spyre._inductor.op_spec import TensorArg, TensorWorkDivision, OpSpec, UnimplementedOp, LoopSpec, CountSource, spyre_constant_tensor, spyre_arange_tensor, IndirectAccess, DebugHandle, SourceLoc, ProvenanceTransform
+                from torch_spyre.execution.async_compile import SpyreAsyncCompile
+                from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout, spyre_empty_with_layout, set_spyre_tensor_layout, _spyre_empty_sharded
+                import subprocess
+                from torch_spyre.ops.eager import _run_compiled_fallback
+            """
 
 
-class SpyrePythonWrapperCodegen(PythonWrapperCodegen):
-    def __init__(self):
-        super().__init__()
+@functools.lru_cache(maxsize=1)
+def _wrapper_import_namespace() -> dict:
+    namespace: dict = {}
+    exec(textwrap.dedent(SPYRE_WRAPPER_IMPORTS), namespace)
+    return namespace
+
+
+def spec_eval_namespace() -> dict:
+    """Return a namespace in which OpSpec source text emitted by
+    ``SpyreKernel.codegen_kernel`` evaluates to the same objects as in the
+    generated wrapper module (same names from SPYRE_WRAPPER_IMPORTS).
+
+    The imports run once per process; each call returns a fresh copy, so a
+    caller may add names to it."""
+    return dict(_wrapper_import_namespace())
+
+
+class _SpyreWrapperCodegenMixin(PythonWrapperCodegen):
+    """Spyre wrapper-codegen behavior shared by the top-level graph wrapper and
+    the invoke_subgraph wrapper.
+
+    These overrides are about *how a Spyre buffer/op is emitted* (device-layout
+    allocation, HBM-pool reuse/free, constant-tensor fallback). They are
+    graph-role-agnostic, so both the parent graph and a nested_compile_region
+    subgraph need them. Role-specific behavior (header emission, benchmark
+    harness, launcher naming) is NOT here — it stays on the concrete wrapper
+    classes, so a subgraph keeps the stock ``write_header = pass`` and does not
+    double-emit imports.
+    """
+
+    def val_to_arg_str(self, s, type_=None):
+        # An aten fallback's device= argument would otherwise render as repr(device).
+        if isinstance(s, torch.device) and device_expr(s) == DEVICE_VAR:
+            return DEVICE_VAR
+        return super().val_to_arg_str(s, type_)
+
+    def _patch_sizevars(self) -> None:
+        # Spyre device layout is not fully visible to Inductor, so its loop
+        # simplification would be wrong (see noop_simplify_loops_impl). Applied
+        # per GraphLowering, so the subgraph's own sizevars is patched too.
         V.graph.sizevars._simplify_loops_impl = noop_simplify_loops_impl.__get__(
             V.graph.sizevars, SizeVarAllocator
         )
-
-    @staticmethod
-    def create(
-        is_subgraph: bool,
-        subgraph_name: Optional[str],
-        parent_wrapper: Optional[PythonWrapperCodegen],
-        partition_signatures: Optional[GraphPartitionSignature] = None,
-    ):
-        if is_subgraph:
-            assert subgraph_name is not None
-            assert parent_wrapper is not None
-            return SubgraphPythonWrapperCodegen(
-                subgraph_name, parent_wrapper, partition_signatures
-            )
-        return SpyrePythonWrapperCodegen()
-
-    def write_header(self) -> None:
-        super().write_header()
-        self.imports.splice(
-            """
-                from sympy import sympify
-                from torch_spyre._inductor.op_spec import TensorArg, OpSpec, UnimplementedOp, LoopSpec, spyre_constant_tensor, IndirectAccess, DebugHandle, SourceLoc, ProvenanceTransform
-                from torch_spyre.execution.async_compile import SpyreAsyncCompile
-                from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout, spyre_empty_with_layout, set_spyre_tensor_layout
-                import subprocess
-            """,
-            strip=True,
-        )
-        self.header.writeline(
-            "from torch_spyre._C import reinterpret_tensor as reinterpret_tensor"
-        )
-        self.header.writeline(
-            "from torch_spyre._C import reinterpret_tensor_with_layout"
-        )
-        self.header.writeline("del async_compile")
-        self.header.writeline("async_compile = SpyreAsyncCompile()")
-
-    def generate(self, is_inference):
-        """Override to add pool allocation/deallocation around kernel calls."""
-        result_tuple = super().generate(is_inference)
-        wrapper_value_with_linemap, kernel_decls = result_tuple
-
-        hbm_pool_size = getattr(V.graph, "hbm_pool_size", 0)
-        if hbm_pool_size > 0:
-            wrapper_str = str(wrapper_value_with_linemap.value)
-
-            # Inject pool allocation before kernel calls and cleanup before return.
-            lines = wrapper_str.split("\n")
-
-            # Add `del _pool` before `return (` statement.
-            for i in range(len(lines) - 1, -1, -1):
-                line = lines[i].strip()
-                if line.startswith("return ("):
-                    indent = len(lines[i]) - len(lines[i].lstrip())
-                    lines.insert(i, " " * indent + "del _pool")
-                    break
-
-            # Add pool allocation before first kernel call (`.run(`).
-            pool_alloc_code = self.allocate_hbm_pool()
-            for i, line in enumerate(lines):
-                if ".run(" in line:
-                    indent = len(line) - len(line.lstrip())
-                    lines.insert(i, " " * indent + pool_alloc_code)
-                    break
-
-            wrapper_str = "\n".join(lines)
-            wrapper_value_with_linemap = ValueWithLineMap(
-                value=wrapper_str, line_map=wrapper_value_with_linemap.line_map
-            )
-
-        return (wrapper_value_with_linemap, kernel_decls)
 
     def make_buffer_allocation(self, buffer: BufferLike):
         layout = buffer.get_layout()
@@ -116,22 +101,100 @@ class SpyrePythonWrapperCodegen(PythonWrapperCodegen):
         codegen_shape_tuple = self.codegen_python_shape_tuple(tuple(layout.size))
         codegen_stride_tuple = self.codegen_python_shape_tuple(tuple(layout.stride))
 
+        placement = placement_of(name)
+        if placement is not None:
+            # Output of a non-unified kernel: shard c lands in chunk c.
+            return (
+                f"{name} = _spyre_empty_sharded("
+                f"list({codegen_shape_tuple}), {layout.dtype}, "
+                f"{placement.shard_dim}, {placement.num_shards})"
+            )
+
         out = (
             f"{name} = spyre_empty_with_layout("
             f"{codegen_shape_tuple}, "
             f"{codegen_stride_tuple}, "
             f"{layout.dtype}, "
-            f"{layout.device_layout!r})"
+            f"{layout.device_layout!r}, "
+            f"device={device_expr(layout.device)}"
         )
 
-        return out
+        # Cross-kernel contract: a graph output that feeds another compiled
+        # region carries its (min, max, granularity) so that region can read it.
+        if name in V.graph.get_output_names():
+            reserved = output_reserved_dims(V.graph, tuple(layout.size))
+            if reserved:
+                out += f", reserved_dims={reserved!r}"
+
+        return out + ")"
 
     def generate_const_tensor_fallback(self, node):
         value = node.constant_args[0]
         dtype = node.layout.dtype
-        device = node.layout.device
+        device = device_expr(node.layout.device, quote='"')
         self.writeline(
-            f'{node.get_name()} = spyre_constant_tensor({value}, torch.device("{device}"), {dtype})'
+            f"{node.get_name()} = spyre_constant_tensor({value}, {device}, {dtype})"
+        )
+
+    def generate_arange_tensor_fallback(self, node):
+        length, column = node.constant_args
+        dtype = node.layout.dtype
+        device = device_expr(node.layout.device, quote='"')
+        self.writeline(
+            f"{node.get_name()} = spyre_arange_tensor({length}, "
+            f"{device}, {dtype}, column={column})"
+        )
+
+    def _generate_extern_kernel_alloc_helper(self, extern_kernel, args):
+        """Mark calls whose eager result is consumed inside this graph.
+
+        Spyre eager kernels normally preserve their actual device layout at an
+        eager boundary.  A ``FallbackKernel`` output, however, is assigned a
+        canonical layout by Inductor before the runtime eager call occurs.  The
+        marker lets the eager dispatcher normalize only this in-graph case.
+        """
+        if not isinstance(extern_kernel, ir.FallbackKernel):
+            return super()._generate_extern_kernel_alloc_helper(extern_kernel, args)
+
+        no_return = isinstance(extern_kernel.layout, ir.NoneLayout)
+        output_name = extern_kernel.get_name()
+        origin_node = extern_kernel.get_origin_node()
+        kernel_name = extern_kernel.get_kernel_name()
+        ending = self.ending
+        if config.memory_planning and "view_as_complex" in kernel_name:
+            ending = f".clone(){ending}"
+
+        comma = ", " if args else ""
+        call = f"_run_compiled_fallback({kernel_name}{comma}{', '.join(args)}){ending}"
+        if no_return:
+            self.writeline(f"{self.declare}{call}")
+        else:
+            self.writeline(f"{self.declare}{output_name} = {call}")
+            if (
+                self.supports_intermediate_hooks
+                and config.generate_intermediate_hooks
+                and origin_node is not None
+            ):
+                counters["inductor"]["intermediate_hooks"] += 1
+                self.writeline(
+                    f"run_intermediate_hooks({origin_node.name!r}, {output_name})"
+                )
+
+    def generate_fallback_kernel_with_runtime_lookup(
+        self,
+        buf_name,
+        python_kernel_name,
+        get_args,
+        op_overload,
+        raw_args,
+        outputs,
+    ) -> None:
+        """Apply the same marker to runtime-looked-up fallback overloads."""
+        args = list(get_args())
+        comma = ", " if args else ""
+        self.writeline(
+            f"{buf_name} = _run_compiled_fallback("
+            f"{python_kernel_name}{comma}{', '.join(args)})"
         )
 
     def _is_hbm_pool_buffer(self, buffer: BufferLike) -> bool:
@@ -150,30 +213,90 @@ class SpyrePythonWrapperCodegen(PythonWrapperCodegen):
         if old_name not in V.graph.get_output_names() and delete_old:
             del_line = f"; {self.make_buffer_free(old)}"
 
-        if old.get_size() == new.get_size() and old.get_stride() == new.get_stride():
+        new_offset = new.get_layout().offset or 0
+        old_offset = old.get_layout().offset or 0
+        if (
+            old.get_size() == new.get_size()
+            and old.get_stride() == new.get_stride()
+            and old_offset == new_offset
+        ):
             return self.codegen_exact_buffer_reuse(old_name, new_name, del_line)
 
         new_stl = new.get_layout().device_layout
-        reinterpret_view = f"reinterpret_tensor_with_layout({old_name}, {new.get_size()}, {new.get_stride()}, 0, {new_stl!r})"
+        # reinterpret_tensor_with_layout's offset arg is added to old_name's
+        # *current* runtime storage_offset (see spyre_views.cpp), not treated
+        # as an absolute target. Passing old's offset directly double-counts
+        # it; the delta to new's offset is what actually shifts to the right
+        # place.
+        offset_increment = new_offset - old_offset
+        # Static-shape paths only: a symbolic offset would render a bare
+        # sympy expression into the generated source below.
+        if getattr(offset_increment, "free_symbols", None):
+            raise Unsupported(
+                f"symbolic storage_offset not supported in buffer-reuse codegen: "
+                f"{offset_increment!r}"
+            )
+        reinterpret_view = f"reinterpret_tensor_with_layout({old_name}, {new.get_size()}, {new.get_stride()}, {offset_increment}, {new_stl!r})"
         return f"{self.declare}{new_name} = {reinterpret_view}{del_line}  {self.comment} reuse"
 
-    def allocate_hbm_pool(self):
-        """Allocate the intermediate pool."""
-        # _pool is an opaque, flat byte-addressed region: individual buffers
-        # are placed into it at byte offsets (see hbm_pool_planning.py's
-        # layout.allocation["hbm_pool"] = offset) and it is passed to kernels
-        # as-is, never sliced/reshaped in Python.  A 1D uint8 tensor of
-        # pool_size_bytes elements is the natural, unambiguous
-        # representation -- no need to route it through a multi-dim device
-        # layout, and no need to divide by 128 (each uint8 element is
-        # already one byte, not one stick).
-        pool_size_bytes = getattr(V.graph, "hbm_pool_size", SEGMENT_SIZE)
-        return (
-            f"_pool = spyre_empty_with_layout("
-            f"({pool_size_bytes},), (1,), "
-            f"torch.uint8, SpyreTensorLayout(device_size=[{pool_size_bytes}], "
-            f"stride_map=[1], device_dtype=DataFormats.SENINT8))"
+
+class SpyrePythonWrapperCodegen(_SpyreWrapperCodegenMixin, PythonWrapperCodegen):
+    def __init__(self):
+        super().__init__()
+        self._patch_sizevars()
+
+    @staticmethod
+    def create(
+        is_subgraph: bool,
+        subgraph_name: Optional[str],
+        parent_wrapper: Optional[PythonWrapperCodegen],
+        partition_signatures: Optional[GraphPartitionSignature] = None,
+    ):
+        if is_subgraph:
+            assert subgraph_name is not None
+            assert parent_wrapper is not None
+            return SpyreSubgraphPythonWrapperCodegen(
+                subgraph_name, parent_wrapper, partition_signatures
+            )
+        return SpyrePythonWrapperCodegen()
+
+    def write_header(self) -> None:
+        super().write_header()
+        self.imports.splice(SPYRE_WRAPPER_IMPORTS, strip=True)
+        self.header.writeline(
+            "from torch_spyre._C import reinterpret_tensor as reinterpret_tensor"
         )
+        self.header.writeline(
+            "from torch_spyre._C import reinterpret_tensor_with_layout"
+        )
+        self.header.writeline("del async_compile")
+        self.header.writeline("async_compile = SpyreAsyncCompile()")
+        if spyre_config.device_agnostic_cache:
+            self.header.writeline(HEADER_LINE)
+
+
+class SpyreSubgraphPythonWrapperCodegen(
+    _SpyreWrapperCodegenMixin, SubgraphPythonWrapperCodegen
+):
+    """Spyre wrapper for an invoke_subgraph body (e.g. a nested_compile_region
+    decoder block reused across layers).
+
+    Inherits the stock subgraph plumbing (launcher naming, empty ``write_header``
+    so imports are not re-emitted, input/output signature handling) from
+    ``SubgraphPythonWrapperCodegen`` and layers the Spyre buffer/op codegen on
+    top via the mixin. Without this, subgraph codegen fell back to the stock
+    wrapper and hit ``AttributeError`` the moment it emitted a Spyre buffer
+    (e.g. a SpyreConstantFallback materialized by split_multi_ops).
+    """
+
+    def __init__(
+        self,
+        subgraph_name: str,
+        parent_wrapper: PythonWrapperCodegen,
+        partition_signatures: Optional[GraphPartitionSignature] = None,
+    ):
+        super().__init__(subgraph_name, parent_wrapper, partition_signatures)
+        self._patch_sizevars()
 
 
 def noop_simplify_loops_impl(

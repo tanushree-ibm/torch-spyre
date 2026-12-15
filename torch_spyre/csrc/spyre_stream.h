@@ -19,16 +19,16 @@
 #include <ATen/ATen.h>
 #include <c10/core/Stream.h>
 
+#include <cstdint>
+#include <memory>
 #include <vector>
 
+#include "job_plan.h"
 #include "module.h"
 #include "spyre_error.h"
 #include "spyre_kernel.h"
 
 namespace spyre {
-
-// Forward declaration
-struct JobPlan;
 
 class SpyreStream {
  private:
@@ -47,11 +47,16 @@ class SpyreStream {
   bool query() const;        // Check if work completed
   void synchronize() const;  // Block until work done
 
-  void copyAsync(const at::Tensor& src, const at::Tensor& dst) const;
+  // With stage_pageable_h2d, a pageable H2D source is safe to modify as soon
+  // as this returns, as for a CUDA non-blocking copy. A pinned source is still
+  // read by the DMA after return.
+  void copyAsync(const at::Tensor& src, const at::Tensor& dst,
+                 bool stage_pageable_h2d = false) const;
   void copyProgramAsync(void* prog_cpu_ptr,
                         const flex::CompositeAddress* device_address) const;
 
-  void launch(const JobPlan& plan, const std::vector<at::Tensor>& args) const;
+  void launch(const JobPlan& plan, const std::vector<at::Tensor>& args,
+              std::vector<SymbolicArg> symbolic_args = {}) const;
 
   // Typed flex operation launches. These are the single chokepoint through
   // which torch-spyre submits work to the underlying flex stream; the raw
@@ -61,10 +66,12 @@ class SpyreStream {
   void launchCompute(flex::ComputeParams* params) const;
   void launchHostCallback(flex::HostCallbackParams* params) const;
   // Device-side MEMORY_FILL DMA. Routes through the typed
-  // flex::RuntimeStream::fillAsync overload, which performs the value->pattern
-  // conversion internally (no FillParams construction here).
-  void fillAsync(const flex::CompositeAddress* dst, double value,
-                 DataFormats dtype, bool use_dmai) const;
+  // flex::RuntimeStream::launchOperation(FillAsyncParams*) wrapper, which
+  // performs the value->pattern conversion internally.
+  void launchFillAsync(flex::FillAsyncParams* params) const;
+  void launchCopyRaw(flex::CopyRawParams* params) const;
+  // Host-side compute for deeptools host compute calls.
+  flex::HostComputeBuffer* launchHostCompute(flex::HostComputeParams*) const;
 
   // Conversions
   c10::Stream unwrap() const;
@@ -75,9 +82,10 @@ class SpyreStream {
 
  private:
   flex::RuntimeStream* resolveRuntimeHandle() const;
-  void copyAsyncImpl(void* cpu_ptr,
+  void copyAsyncImpl(void* cpu_ptr, size_t host_capacity,
                      const flex::CompositeAddress* device_address,
-                     const DataConversionInfo* dci, bool host2device) const;
+                     const DataConversionInfo* dci, bool host2device,
+                     std::shared_ptr<void> host_lifetime = nullptr) const;
 };
 
 /**

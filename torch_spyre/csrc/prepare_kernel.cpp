@@ -28,9 +28,10 @@
 #include <vector>
 
 #include "job_plan.h"
+#include "kernel_provenance_registry.h"
 #include "logging.h"
 #include "spyre_allocator.h"
-#include "spyrecode-host-functions/spyrecode.h"
+#include "spyrecode-host-functions/hcm.h"
 
 namespace spyre {
 
@@ -86,11 +87,6 @@ static TransferDirection parse_transfer_direction(const std::string& dirn_str) {
   return TransferDirection::Unknown;
 }
 
-// Program segment boundaries for validation
-static const uint64_t prog_offset_base = flex::PROG_OFFSET_BASE;
-static const uint64_t prog_offset_limit =
-    flex::PROG_OFFSET_BASE + flex::SEGMENT_SIZE;
-
 /**
  * @brief Helper to compute CompositeAddress with offset from device_addr for
  * program
@@ -102,22 +98,22 @@ static flex::CompositeAddress compute_offset_address(
   TORCH_CHECK(job_allocation.chunks().size() == 1,
               "job_allocation must have 1 chunk");
 
+  const auto [segment_id, segment_offset, segment_type] =
+      flex::decodeDevicePointer(dev_ptr);
   // Validate device pointer is within program segment bounds
-  TORCH_CHECK(dev_ptr >= prog_offset_base && dev_ptr < prog_offset_limit,
-              "Device pointer 0x", std::hex, dev_ptr,
-              " is out of program segment bounds [0x", prog_offset_base, ", 0x",
-              prog_offset_limit, ")");
+  TORCH_CHECK(segment_type == flex::MemoryType::Program, "Device pointer 0x",
+              std::hex, dev_ptr, " has memory type ",
+              static_cast<int>(segment_type),
+              " but must be in segment 7 (Program) for ComputeOnDevice");
 
-  // Calculate offset
-  uint64_t offset = dev_ptr - prog_offset_base;
   if (size == 0) {
-    size = job_allocation.total_size() - offset;
+    size = job_allocation.total_size() - segment_offset;
   }
 
   // Get the first chunk and add offset to its address
   const auto& base_chunk = job_allocation.chunks()[0];
   flex::LogicalAddress offset_addr(base_chunk.addr.region_id,
-                                   base_chunk.addr.offset + offset);
+                                   base_chunk.addr.offset + segment_offset);
   flex::Chunk offset_chunk(offset_addr, size, base_chunk.domain_id);
   return flex::CompositeAddress(offset_chunk);
 }
@@ -211,9 +207,13 @@ static int64_t safe_stoll(const std::string& str,
 }
 
 JobPlanBuilder::JobPlanBuilder(const std::string& spyrecode_dir,
-                               const SpyreStream* stream)
+                               const SpyreStream* stream,
+                               std::optional<std::string> profiler_event_name,
+                               std::string sdsc_bundle_dir_prefix)
     : spyrecode_dir_(spyrecode_dir),
-      stream_(stream ? *stream : getCurrentStream()) {
+      stream_(stream ? *stream : getCurrentStream()),
+      profiler_event_name_(std::move(profiler_event_name)),
+      sdsc_bundle_dir_prefix_(std::move(sdsc_bundle_dir_prefix)) {
   // Validate directory exists
   TORCH_CHECK(std::filesystem::exists(spyrecode_dir_),
               "SpyreCode directory does not exist: ", spyrecode_dir_.string());
@@ -256,20 +256,32 @@ void JobPlanBuilder::executeAllocate(const nlohmann::json& cmd) {
   const auto& allocate_props =
       cmd.contains("properties") ? cmd["properties"] : nlohmann::json();
 
-  TORCH_CHECK(allocate_props.contains("size"),
-              "Allocate command missing 'size' property");
+  // Validate and parse both sizes before allocating anything, so a malformed
+  // dynamic_size cannot throw with the static allocation already made.
+  TORCH_CHECK(allocate_props.contains("static_size"),
+              "Allocate command missing 'static_size' property");
 
-  std::string size_str = allocate_props["size"].get<std::string>();
-  size_t size = safe_stoull(size_str, "Allocate size");
+  std::string static_size_str =
+      allocate_props["static_size"].get<std::string>();
+  size_t static_size = safe_stoull(static_size_str, "Allocate static size");
+
+  TORCH_CHECK(allocate_props.contains("dynamic_size"),
+              "Allocate command missing 'dynamic_size' property");
+
+  std::string dynamic_size_str =
+      allocate_props["dynamic_size"].get<std::string>();
+  size_t dynamic_size = safe_stoull(dynamic_size_str, "Allocate dynamic size");
 
   auto& allocator = SpyreAllocator::instance();
   flex::AllocationDirective directive(flex::PlacementPolicy::Bind, {0},
                                       std::nullopt, flex::MemoryType::Program);
-  c10::DataPtr allocated_ptr = allocator.allocate(size, directive);
+  c10::DataPtr allocated_ptr = allocator.allocate(static_size, directive);
 
   job_allocation_.emplace_back(
       std::move(static_cast<SharedOwnerCtx*>(allocated_ptr.get_context())
                     ->composite_addr));
+
+  dynamic_size_ = dynamic_size;
 }
 
 void JobPlanBuilder::executeInitTransfer(const nlohmann::json& cmd) {
@@ -347,7 +359,15 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnDevice(
   // in the trace without dragging the full /tmp/torchinductor_*/... prefix.
   // The step index disambiguates multi-compute plans.
   std::string name;
-  if (cmd.contains("name") && cmd["name"].is_string()) {
+  // A compiler provenance name deliberately overrides any backend-emitted
+  // label: every compute step needs the same stable bundle join key. Without a
+  // provenance name, preserve the existing backend and directory fallbacks.
+  if (profiler_event_name_.has_value() && !profiler_event_name_->empty()) {
+    name = *profiler_event_name_ + "#" + std::to_string(step_idx);
+    TORCH_CHECK(name.size() <= kAIUptiActivityNameMaxBytes,
+                "profiler-visible compute name exceeds AIUPTI limit: ",
+                name.size(), " bytes > ", kAIUptiActivityNameMaxBytes);
+  } else if (cmd.contains("name") && cmd["name"].is_string()) {
     name = cmd["name"].get<std::string>();
   } else {
     auto inner = spyrecode_dir_.filename();  // spyreCodeDir
@@ -357,23 +377,25 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnDevice(
            std::to_string(step_idx);
   }
 
+  const auto [segment_id, segment_offset, segment_type] =
+      flex::decodeDevicePointer(job_bin_ptr);
+
   // job_bin_ptr is the segment-7 virtual address where the program's
   // instructions begin (after the program-correction region). Validate it is in
   // segment 7 and derive the offset of that entry point within the program
   // allocation (0 when the binary starts at the allocation base).
-  TORCH_CHECK(
-      job_bin_ptr >= prog_offset_base && job_bin_ptr < prog_offset_limit,
-      "job_bin_ptr 0x", std::hex, job_bin_ptr,
-      " is out of program segment bounds [0x", prog_offset_base, ", 0x",
-      prog_offset_limit, ")");
-  uint64_t bootstrap_offset = job_bin_ptr - prog_offset_base;
+  TORCH_CHECK(segment_type == flex::MemoryType::Program, "job_bin_ptr 0x",
+              std::hex, job_bin_ptr, " has memory type ",
+              static_cast<int>(segment_type), ", expected type ",
+              static_cast<int>(flex::MemoryType::Program),
+              " (Program segment)");
 
   // Hand flex the program's FULL allocation as a non-owning descriptor over the
   // same chunk (the owning CompositeAddress stays in job_allocation_, which is
   // later moved into the JobPlan and outlives this step). flex bounds the
   // segment-7 xlat to its total_size() -- the real deeptools Allocate footprint
-  // -- instead of the 16GB SEGMENT_SIZE. The size grows automatically if/when
-  // deeptools grows the Allocate, requiring no further change here.
+  // -- instead of the 16GB SEGMENT_SIZE. The size grows automatically
+  // if/when deeptools grows the Allocate, requiring no further change here.
   TORCH_CHECK(job_allocation_.at(0).chunks().size() == 1,
               "job_allocation must have 1 chunk");
   TORCH_CHECK(
@@ -381,42 +403,129 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnDevice(
       "ComputeOnDevice program allocation must be populated (size > 0)");
   flex::CompositeAddress program_address(job_allocation_.at(0).chunks()[0]);
 
-  return std::make_unique<JobPlanStepCompute>(
-      std::move(program_address), bind_io_addresses_, bootstrap_offset,
-      std::move(name));
+  // Remember the activity name base. build() registers the SDSC bundle
+  // directory prefix under it once the whole plan is validated. Keying on the
+  // final activity name keeps the registry in step with every naming branch
+  // above whether or not provenance is present.
+  activity_name_bases_.insert(spyre::activityNameBase(name));
+
+  return std::make_unique<JobPlanStepCompute>(std::move(program_address),
+                                              bind_io_addresses_,
+                                              segment_offset, std::move(name));
 }
 
 std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnHost(
     const nlohmann::json& cmd) {
-  // Parse ohandle
-  TORCH_CHECK(cmd.contains("ohandle"),
-              "ComputeOnHost command missing 'ohandle' property");
-  std::string ohandle = cmd["ohandle"].get<std::string>();
+  // This overload is only reached when there is NO adjacent DataTransfer H2D
+  // to consume (edge-case or test).  It is not expected in production
+  // SpyreCode — the translator always emits ComputeOnHost before a DataTransfer
+  // H2D.  Assert so that incorrect JSON is caught early.
+  TORCH_CHECK(false,
+              "translateComputeOnHost: ComputeOnHost must be immediately "
+              "followed by a DataTransfer H2D; isolated ComputeOnHost is "
+              "not supported");
+  return nullptr;  // unreachable
+}
 
-  // Allocate pinned buffer
-  auto it = pinned_buffer_map_.find(ohandle);
-  TORCH_CHECK(it == pinned_buffer_map_.end(), "ohandle '", ohandle,
-              "' already exists in pinned buffer map");
-  TORCH_CHECK(cmd.contains("size"),
-              "ComputeOnHost command missing 'size' property");
-  std::string size_str = cmd["size"].get<std::string>();
-  size_t buffer_size = safe_stoull(size_str, "ComputeOnHost size");
-
+// Which host-compute input slots a correction's symbol definitions read, from
+// the Hcm's variable data conversion info: inputSym_ holds one symbol id per
+// input slot, in the bundle's parameter order, and every definition is an
+// array ["V<sym>", <op>, operands...] whose operands name a symbol as the
+// letter V followed by the signed id, so slot id -3 is the token "V-3".
+// Element 0 is the symbol being defined, not a read. An empty result means the
+// metadata did not have this shape, and the launch then uploads the whole
+// correction.
+std::vector<bool> correctionReadsInputs(const nlohmann::json& hcm) {
+  std::vector<bool> reads;
   try {
-    pinned_buffer_map_[ohandle] = HostBuffer(buffer_size);
+    if (!hcm.contains("vdci")) {
+      return reads;
+    }
+    const nlohmann::json& vdci = hcm["vdci"];
+    if (!vdci.contains("inputSym_") || !vdci["inputSym_"].is_array() ||
+        !vdci.contains("variableDefs_") || !vdci["variableDefs_"].is_array()) {
+      return reads;
+    }
+    std::vector<std::string> tokens;
+    for (const auto& symbol : vdci["inputSym_"]) {
+      if (symbol.is_number_integer()) {
+        tokens.push_back("V" + std::to_string(symbol.get<int64_t>()));
+      } else if (symbol.is_string()) {
+        tokens.push_back(symbol.get<std::string>());
+      } else {
+        return reads;
+      }
+    }
+    reads.assign(tokens.size(), false);
+    for (const auto& definition : vdci["variableDefs_"]) {
+      if (!definition.is_array()) {
+        continue;
+      }
+      // The operands start after the defined symbol and the op code.
+      for (size_t t = 2; t < definition.size(); ++t) {
+        const nlohmann::json& term = definition[t];
+        if (!term.is_string()) {
+          continue;
+        }
+        const std::string value = term.get<std::string>();
+        for (size_t slot = 0; slot < tokens.size(); ++slot) {
+          if (value == tokens[slot]) {
+            reads[slot] = true;
+          }
+        }
+      }
+    }
+  }
+  catch (const std::exception&) {
+    reads.clear();
+  }
+  return reads;
+}
+
+/**
+ * @brief Parse a ComputeOnHost + adjacent DataTransfer-H2D command pair into a
+ * single JobPlanStepHostCompute that owns both the produce and the H2D launch.
+ *
+ * @param hc_props  Properties from the ComputeOnHost command.
+ * @param h2d_props Properties from the adjacent DataTransfer H2D command.
+ */
+std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnHostWithH2D(
+    const nlohmann::json& hc_props, const nlohmann::json& h2d_props) {
+  // ---- Parse ComputeOnHost properties ----
+  TORCH_CHECK(hc_props.contains("ohandle"),
+              "ComputeOnHost command missing 'ohandle' property");
+  std::string ohandle = hc_props["ohandle"].get<std::string>();
+
+  // Determine correction_size from ComputeOnHost "size" field.
+  TORCH_CHECK(hc_props.contains("size"),
+              "ComputeOnHost command missing 'size' property");
+  std::string hc_size_str = hc_props["size"].get<std::string>();
+  size_t correction_size = safe_stoull(hc_size_str, "ComputeOnHost size");
+
+  // Allocate a pinned buffer so the handle is registered (the adjacent H2D
+  // step used to read from this buffer; now the HostCompute step allocates a
+  // RaiiBuffer at launch time and the pinned buffer is no longer needed as a
+  // DMA source).  We still register it in the map so existing lookups by
+  // handle name don't fail.
+  auto map_it = pinned_buffer_map_.find(ohandle);
+  TORCH_CHECK(map_it == pinned_buffer_map_.end(), "ohandle '", ohandle,
+              "' already exists in pinned buffer map");
+  try {
+    // Allocate a minimal stub; real data flows via RaiiBuffer at launch time.
+    pinned_buffer_map_[ohandle] = std::make_shared<HostBuffer>(correction_size);
   }
   catch (const std::bad_alloc&) {
     TORCH_CHECK(false,
-                "Failed to allocate pinned buffer for host compute output '",
-                ohandle, "', size=", buffer_size, " bytes");
+                "Failed to allocate pinned buffer stub for host compute '",
+                ohandle, "', size=", correction_size, " bytes");
   }
 
   // Parse ishape
   // TODO(jni): further discussion is required on "ishape". See #2522. For now,
   // it's vector<int64_t>, and it's {0}, it's for fake symbols
-  TORCH_CHECK(cmd.contains("ishape"),
+  TORCH_CHECK(hc_props.contains("ishape"),
               "ComputeOnHost command missing 'ishape' property");
-  const nlohmann::json& ishape_json = cmd["ishape"];
+  const nlohmann::json& ishape_json = hc_props["ishape"];
   TORCH_CHECK(ishape_json.is_array(),
               "ComputeOnHost 'ishape' must be an array");
   std::vector<int64_t> ishape;
@@ -428,27 +537,22 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnHost(
   }
 
   // Parse ihandle
-  void* inp_ptr = nullptr;
-  TORCH_CHECK(cmd.contains("ihandle"),
+  const void* inp_ptr = nullptr;
+  TORCH_CHECK(hc_props.contains("ihandle"),
               "ComputeOnHost command missing 'ihandle' property");
-  std::string ihandle = cmd["ihandle"].get<std::string>();
+  std::string ihandle = hc_props["ihandle"].get<std::string>();
   if (!ihandle.empty()) {
-    // Get input buffer from pinned_buffer_map_
-    it = pinned_buffer_map_.find(ihandle);
+    auto it = pinned_buffer_map_.find(ihandle);
     TORCH_CHECK(it != pinned_buffer_map_.end(), "ihandle '", ihandle,
                 "' not found in pinned buffer map");
-    inp_ptr = it->second.data();
+    inp_ptr = it->second->data();
   }
 
   // Parse hcm JSON
-  TORCH_CHECK(cmd.contains("hcm"),
+  TORCH_CHECK(hc_props.contains("hcm"),
               "ComputeOnHost command missing 'hcm' property");
-  const nlohmann::json& hcm_json = cmd["hcm"];
-
-  // Create Hcm object and import from JSON string
-  auto hcm_data = std::make_unique<Hcm>();
-  std::string hcm_json_str = hcm_json.dump();
-
+  auto hcm_data = std::make_unique<deeptools::Hcm>();
+  std::string hcm_json_str = hc_props["hcm"].dump();
   try {
     hcm_data->importJsonStr(hcm_json_str);
   }
@@ -457,9 +561,38 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnHost(
                 "': ", e.what());
   }
 
-  // Create and return JobPlanStepHostCompute
+  // ---- Parse adjacent DataTransfer H2D properties ----
+  TORCH_CHECK(h2d_props.contains("dev_ptr"),
+              "DataTransfer H2D (adjacent to ComputeOnHost) missing 'dev_ptr'");
+  TORCH_CHECK(h2d_props.contains("size"),
+              "DataTransfer H2D (adjacent to ComputeOnHost) missing 'size'");
+
+  std::string dev_ptr_str = h2d_props["dev_ptr"].get<std::string>();
+  std::string h2d_size_str = h2d_props["size"].get<std::string>();
+  uint64_t device_ptr = safe_stoull(dev_ptr_str, "DataTransfer H2D dev_ptr");
+  size_t transfer_size = safe_stoull(h2d_size_str, "DataTransfer H2D size");
+
+  TORCH_CHECK(correction_size == transfer_size, "ComputeOnHost size (",
+              correction_size,
+              ") does not match adjacent DataTransfer H2D size (",
+              transfer_size, ") for ohandle '", ohandle, "'");
+
+  flex::CompositeAddress device_address =
+      compute_offset_address(job_allocation_.at(0), device_ptr, transfer_size);
+
+  // What the launch needs to cut a symbolic loop's upload to the iterations
+  // that run: the size of the address table leading the blob (the Hcm's
+  // second senconst, written first by the host executor) and the input slots
+  // this step's definitions read.
+  size_t address_table_bytes = 0;
+  if (hcm_data->senConstants.size() == 2) {
+    address_table_bytes = hcm_data->senConstants[1].sizeInBytes();
+  }
+  std::vector<bool> reads_input = correctionReadsInputs(hc_props["hcm"]);
+
   return std::make_unique<JobPlanStepHostCompute>(
-      std::move(hcm_data), pinned_buffer_map_[ohandle].data(), inp_ptr, ishape);
+      std::move(hcm_data), correction_size, std::move(device_address), inp_ptr,
+      std::move(ishape), address_table_bytes, std::move(reads_input));
 }
 
 std::unique_ptr<JobPlanStep> JobPlanBuilder::translateDataTransfer(
@@ -492,7 +625,7 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateDataTransfer(
       auto it = pinned_buffer_map_.find(host_handle_str);
       TORCH_CHECK(it != pinned_buffer_map_.end(), "Host handle '",
                   host_handle_str, "' not found in pinned buffer map");
-      void* host_addr = it->second.data();
+      std::shared_ptr<HostBuffer> host_buffer = it->second;
       uint64_t device_ptr =
           safe_stoull(dev_ptr_str, "DataTransfer H2D dev_ptr");
       size_t transfer_size = safe_stoull(size_str, "DataTransfer H2D size");
@@ -501,7 +634,8 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateDataTransfer(
       flex::CompositeAddress comp_addr = compute_offset_address(
           job_allocation_.at(0), device_ptr, transfer_size);
 
-      return std::make_unique<JobPlanStepH2D>(host_addr, std::move(comp_addr));
+      return std::make_unique<JobPlanStepH2D>(std::move(host_buffer),
+                                              std::move(comp_addr));
     }
 
     case TransferDirection::DeviceToHost: {
@@ -530,28 +664,32 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateDataTransfer(
                   host_handle_str, "' already exists in pinned buffer map");
 
       try {
-        pinned_buffer_map_[host_handle_str] = HostBuffer(transfer_size);
+        pinned_buffer_map_[host_handle_str] =
+            std::make_shared<HostBuffer>(transfer_size);
       }
       catch (const std::bad_alloc&) {
         TORCH_CHECK(false,
                     "Failed to allocate pinned buffer for D2H transfer '",
                     host_handle_str, "', size=", transfer_size, " bytes");
       }
-      void* host_addr = pinned_buffer_map_[host_handle_str].data();
+      std::shared_ptr<HostBuffer> host_buffer =
+          pinned_buffer_map_[host_handle_str];
 
       // If device_ptr is in segment 7, calculate CompositeAddress and store it
       // in JobPlanStepH2D. If device_ptr is in tensor segments, store
       // device_ptr
-      if (flex::dmvaToSegmentId(device_ptr) == flex::PROG_SEGMENT) {
+      const auto segment_type =
+          std::get<2>(flex::decodeDevicePointer(device_ptr));
+      if (segment_type == flex::MemoryType::Program) {
         // Compute CompositeAddress with offset from device_addr
         flex::CompositeAddress comp_addr = compute_offset_address(
             job_allocation_.at(0), device_ptr, transfer_size);
-        return std::make_unique<JobPlanStepD2H>(std::move(comp_addr), host_addr,
-                                                transfer_size);
+        return std::make_unique<JobPlanStepD2H>(std::move(comp_addr),
+                                                host_buffer, transfer_size);
       } else {
         TORCH_CHECK(bind_io_addresses_ == true,
                     "D2H dev_ptr must be in program segment.")
-        return std::make_unique<JobPlanStepD2H>(device_ptr, host_addr,
+        return std::make_unique<JobPlanStepD2H>(device_ptr, host_buffer,
                                                 transfer_size);
       }
     }
@@ -603,21 +741,60 @@ std::unique_ptr<JobPlan> JobPlanBuilder::translateJobExecPlan() {
   const char* env = std::getenv("BUNDLE_SYMBOLIC_ARGS");
   bind_io_addresses_ = (env == nullptr || std::string(env) != "1");
 
-  // Parse each command in the JobExecPlan and create JobPlanSteps
+  // Parse each command in the JobExecPlan and create JobPlanSteps.
+  //
+  // Merging ComputeOnHost + DataTransfer-H2D pairs:
+  // The SpyreCode always emits a ComputeOnHost followed immediately by a
+  // DataTransfer H2D that transfers the same correction blob (same ohandle /
+  // host_handle_str).  We consume both commands together and build a single
+  // JobPlanStepHostCompute that owns the device destination address and
+  // produces the staged buffer via an inline producer lambda, retiring the
+  // shared output_buffer_ pin and the separate H2D step.
   std::vector<std::unique_ptr<JobPlanStep>> steps;
   for (size_t i = 0; i < job_exec_plan.size(); ++i) {
     try {
-      steps.push_back(translateCommand(job_exec_plan[i], i));
+      const auto& cmd = job_exec_plan[i];
+      TORCH_CHECK(cmd.contains("command") && cmd["command"].is_string(),
+                  "SpyreCode command missing 'command' field at index ", i);
+      const std::string cmd_type = cmd["command"].get<std::string>();
+
+      // Look for a ComputeOnHost that is immediately followed by a
+      // DataTransfer H2D — collapse them into one HostCompute-with-H2D step.
+      if (cmd_type == "ComputeOnHost" && i + 1 < job_exec_plan.size()) {
+        const auto& next_cmd = job_exec_plan[i + 1];
+        if (next_cmd.contains("command") &&
+            next_cmd["command"].get<std::string>() == "DataTransfer") {
+          const auto& next_props = next_cmd.contains("properties")
+                                       ? next_cmd["properties"]
+                                       : nlohmann::json();
+          // Only collapse H2D (dirn == "false")
+          if (next_props.contains("dirn") &&
+              next_props["dirn"].get<std::string>() == "false") {
+            // Build the merged step; consume both commands.
+            steps.push_back(translateComputeOnHostWithH2D(
+                cmd.contains("properties") ? cmd["properties"]
+                                           : nlohmann::json(),
+                next_props));
+            ++i;  // skip the consumed DataTransfer H2D
+            continue;
+          }
+        }
+      }
+
+      steps.push_back(translateCommand(cmd, i));
     }
     catch (const std::exception& e) {
       TORCH_CHECK(false, "Failed to parse SpyreCode command: ", e.what());
     }
   }
 
+  // HostCompute owns H2D on Prep; Compute is Dev. Hazard tracking inserts the
+  // cross-stream edges; otherwise all steps keep per-stream FIFO on Dev.
+
   // TODO(jni): expected_input_shapes to be added once provided in SpyreCode
   // Create pinned_buffers vector from pinned_buffer_map_
   // Move tensors from map to avoid unnecessary reference count increments
-  std::vector<HostBuffer> pinned_buffers;
+  std::vector<std::shared_ptr<HostBuffer>> pinned_buffers;
   pinned_buffers.reserve(pinned_buffer_map_.size());
   for (auto& [ohandle, tensor] : pinned_buffer_map_) {
     pinned_buffers.push_back(std::move(tensor));
@@ -630,7 +807,8 @@ std::unique_ptr<JobPlan> JobPlanBuilder::translateJobExecPlan() {
               std::move(job_allocation_),  // job_allocation
               {},                          // expected_input_shapes
               std::move(pinned_buffers),   // pinned_buffers
-              std::move(inits_)});
+              std::move(inits_),
+              dynamic_size_});
 }
 
 JobPlanBuilder::ValidationResult JobPlanBuilder::validate(
@@ -645,52 +823,22 @@ JobPlanBuilder::ValidationResult JobPlanBuilder::validate(
   // - Verify shape count matches number of input tensors
 
   // P2-14: JobPlan step ordering validation
-  // Enforces the following rule when first step is HostCallback:
-  // - HostCallback→H2D→Compute sequence must be maintained
-  if (!job_plan.steps.empty()) {
-    bool first_is_host_callback = dynamic_cast<const JobPlanStepHostCompute*>(
-                                      job_plan.steps[0].get()) != nullptr;
-
-    if (first_is_host_callback) {
-      enum class ExpectedStep {
-        H2D,      // Expecting H2D after HostCallback
-        Compute,  // Expecting Compute after H2D
-      };
-
-      // Step 0 is already verified as HostCallback; validate from step 1 onward
-      ExpectedStep expected = ExpectedStep::H2D;
-      bool sequence_complete = false;
-
-      for (size_t i = 1; i < job_plan.steps.size(); ++i) {
-        const auto& step = job_plan.steps[i];
-
-        // Check step type using dynamic_cast
-        bool is_h2d =
-            dynamic_cast<const JobPlanStepH2D*>(step.get()) != nullptr;
-        bool is_compute =
-            dynamic_cast<const JobPlanStepCompute*>(step.get()) != nullptr;
-
-        // Validate based on expected state
-        switch (expected) {
-          case ExpectedStep::H2D:
-            TORCH_CHECK(is_h2d, "Step ordering violation at step ", i,
-                        ": HostCallback must be followed by H2D transfer");
-            // H2D must be followed by Compute
-            expected = ExpectedStep::Compute;
-            break;
-
-          case ExpectedStep::Compute:
-            TORCH_CHECK(is_compute, "Step ordering violation at step ", i,
-                        ": H2D transfer must be followed by Compute");
-            sequence_complete = true;
-            break;
-        }
-      }
-
-      TORCH_CHECK(sequence_complete,
-                  "Incomplete step sequence: HostCallback must be followed "
-                  "by H2D transfer and Compute");
-    }
+  // A device program can need multiple correction blobs. Each leading
+  // HostCompute owns its H2D; all must precede the consuming Compute.
+  size_t compute_index = 0;
+  while (compute_index < job_plan.steps.size() &&
+         dynamic_cast<const JobPlanStepHostCompute*>(
+             job_plan.steps[compute_index].get()) != nullptr) {
+    ++compute_index;
+  }
+  if (compute_index > 0) {
+    TORCH_CHECK(compute_index < job_plan.steps.size(),
+                "Incomplete step sequence: HostCompute must be followed "
+                "by Compute");
+    TORCH_CHECK(dynamic_cast<const JobPlanStepCompute*>(
+                    job_plan.steps[compute_index].get()) != nullptr,
+                "Step ordering violation at step ", compute_index,
+                ": HostCompute (with H2D) must be followed by Compute");
   }
 
   // P2-15: Host compute metadata validation
@@ -733,16 +881,29 @@ std::unique_ptr<JobPlan> JobPlanBuilder::build() {
     TORCH_CHECK(false, error_msg);
   }
 
+  // Register the SDSC bundle directory prefix so the activity handler can emit
+  // sdsc_bundle_dir_prefix in trace args metadata whether or not provenance is
+  // present. Done only after the JobPlan has been validated so that a failed
+  // build leaves no entry in the registry.
+  if (!sdsc_bundle_dir_prefix_.empty()) {
+    for (const auto& name_base : activity_name_bases_) {
+      spyre::registerBundleDirPrefix(name_base, sdsc_bundle_dir_prefix_);
+    }
+  }
+
   return job_plan;
 }
 
-std::unique_ptr<JobPlan> prepareKernel(const std::string& spyrecode_dir,
-                                       const SpyreStream* stream) {
-  JobPlanBuilder builder(spyrecode_dir, stream);
+std::unique_ptr<JobPlan> prepareKernel(
+    const std::string& spyrecode_dir, const SpyreStream* stream,
+    std::optional<std::string> profiler_event_name,
+    std::string sdsc_bundle_dir_prefix) {
+  JobPlanBuilder builder(spyrecode_dir, stream, std::move(profiler_event_name),
+                         std::move(sdsc_bundle_dir_prefix));
   auto jobplan = builder.build();
 
   // Dump JobPlan if debug logging is enabled
-  DEBUGINFO("JobPlan:\n", *jobplan);
+  SPYRE_RUNTIME_DEBUG() << "JobPlan:\n" << *jobplan;
 
   return jobplan;
 }

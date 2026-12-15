@@ -34,7 +34,7 @@
 # it cheaply considers (n-1) neighbours every iteration.
 #
 # In order to adjust this algorithm to our setting, we hold a
-# PermutationBasedLayoutSolver from plan_solver as a member. It lets us use a
+# NativePermutationLayoutSolver as a member. It lets us use a
 # permutation of buffers as a source of a layout plan, and modify the permutation
 # and see the modification in the layout plan by repeated swapping. Each
 # reinsertion sweep runs on a throwaway plan.copy(), so the live plan only performs
@@ -62,10 +62,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
     MemoryPlanSolver,
 )
-from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
-from torch_spyre._inductor.scratchpad.permutation_layout import (
-    PermutationBasedLayoutSolver,
-)
+from torch_spyre._C import NativePermutationLayoutSolver
 
 
 class SolverToPermutation:
@@ -73,15 +70,17 @@ class SolverToPermutation:
         self.solver = solver
 
     def permutation(self, buffers: list[LifetimeBoundBuffer]) -> list[int]:
-        """Lay out the given buffers, then sort them by their addresses. Any
-        non-allocated buffers come after all allocated buffers. Return this ordering
-        as a list of indices; the first index is i such that buffers[i] is one of the
-        buffers allocated at address 0, etc. This yields a permutation that gives the
-        given layout, or an equivalent one, or occasionally even a better one."""
-        allocated_buffers = self.solver.plan_layout(copy.deepcopy(buffers))
-        # Typically, allocated_buffers is just the argument to plan_layout, which has
-        # been modified in-place. But we can't assume that. Moreover, we need to
-        # protect the passed in buffers from being modified by the given solver.
+        """Lay out ``self.solver``'s own buffers, then sort ``buffers`` by the
+        resulting addresses (looked up by name). Any non-allocated buffers come
+        after all allocated buffers. Return this ordering as a list of indices;
+        the first index is i such that buffers[i] is one of the buffers
+        allocated at address 0, etc. This yields a permutation that gives the
+        given layout, or an equivalent one, or occasionally even a better one.
+
+        ``buffers`` need not be (and, to protect them from mutation, should not
+        be) the same objects backing ``self.solver`` -- only their names need to
+        match, which is how the resulting addresses are looked up."""
+        allocated_buffers = self.solver.plan_layout()
 
         max_address = max(
             (b.address for b in allocated_buffers if b.address is not None), default=0
@@ -96,55 +95,13 @@ class SolverToPermutation:
 
 
 SolverInitialOption: TypeAlias = (
-    list[int] | Literal["first_fit", "best_fit", "greedy"] | MemoryPlanSolver
+    list[int] | Literal["first_fit", "best_fit"] | MemoryPlanSolver
 )
 SolverScheduleOption: TypeAlias = CoolingSchedule | Literal["auto"]
 
 
 class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
-    """We can only do the full initialization when we know the list of buffers, so
-    this class is just a shim to create the actual solver."""
-
-    def __init__(
-        self,
-        size: int,
-        alignment: int = 128,
-        *,
-        initial: SolverInitialOption = "first_fit",
-        schedule: SolverScheduleOption = "auto",
-        random: Optional[rnd.Random] = None,
-    ):
-        super().__init__(size, alignment)
-        self.initial = initial
-        self.schedule = schedule
-        self.random = random
-
-    def plan_layout(
-        self, buffers: Sequence[LifetimeBoundBuffer], log_lx_usage: bool = False
-    ) -> list[LifetimeBoundBuffer]:
-        # Barred buffers keep address=None and stay out of the permutation
-        # entirely, so no annealing move can ever place one.
-        placeable, _ = self.partition(buffers)
-        if not placeable:
-            return list(buffers)
-        _buffers = list(placeable)
-        solver = SimulatedAnnealingSolverWithBuffers(
-            _buffers,
-            self.limit,
-            self.alignment,
-            initial=self.initial,
-            schedule=self.schedule,
-            random=self.random,
-        )
-        solver.solve()
-        solver.finalize()
-        # The annealer mutates the buffer objects in place, so the caller's full
-        # list (barred buffers included, still at address=None) is the result.
-        return list(buffers)
-
-
-class SimulatedAnnealingSolverWithBuffers:
-    """Drives simulated annealing over a :class:`PermutationBasedLayoutSolver`.
+    """Drives simulated annealing over a :class:`NativePermutationLayoutSolver`.
 
     The layout is held as a *member* (``self.plan``), not a base class. This lets
     each reinsertion sweep run on a throwaway ``plan.copy()`` while the live plan
@@ -152,9 +109,33 @@ class SimulatedAnnealingSolverWithBuffers:
     cleanup swaps) -- so the live layout is never churned through a full sweep.
     """
 
+    @classmethod
+    def supports_paired_buffers(cls) -> bool:
+        return False
+
+    @classmethod
+    def decides_lx_relayouts(cls) -> bool:
+        return False
+
+    @classmethod
+    def generates_divisions(cls) -> bool:
+        return False
+
+    @classmethod
+    def chooses_tilings(cls) -> bool:
+        return False
+
+    @classmethod
+    def tilings_from_menu(cls) -> bool:
+        return False
+
+    @classmethod
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        return False
+
     def __init__(
         self,
-        buffers: list[LifetimeBoundBuffer],
+        buffers: Sequence[LifetimeBoundBuffer],
         size: int,
         alignment: int = 128,
         *,
@@ -162,28 +143,45 @@ class SimulatedAnnealingSolverWithBuffers:
         schedule: SolverScheduleOption = "auto",
         random: Optional[rnd.Random] = None,
     ):
+        super().__init__(buffers, size, alignment)
+        self.size = size
+
+        # Barred buffers keep address=None and stay out of the permutation
+        # entirely, so no annealing move can ever place one. The full buffer
+        # list (barred buffers included) is kept aside so plan_layout can
+        # still return it; every internal structure below (self.buffers, the
+        # initial permutation, self.plan) is built over placeable buffers only.
+        self._all_buffers = self.buffers
+        placeable, _ = self.partition()
+        self.buffers = list(placeable)
+        self._skip_solve = not placeable
+        if self._skip_solve:
+            return
+
         if isinstance(initial, list):
-            if sorted(initial) != list(range(len(buffers))):
+            if sorted(initial) != list(range(len(self.buffers))):
                 raise ValueError(
-                    f"given initial list is not a permutation of range({len(buffers)})"
+                    "given initial list is not a permutation of "
+                    f"range({len(self.buffers)})"
                 )
             self.initial = initial
         else:
             if initial == "first_fit":
-                initial = FirstFitLayoutSolver(size, alignment)
+                initial = FirstFitLayoutSolver(
+                    copy.deepcopy(self.buffers), size, alignment
+                )
             elif initial == "best_fit":
-                initial = BestFitLayoutSolver(size, alignment)
-            elif initial == "greedy":
-                initial = GreedyLayoutSolver(size, alignment)
+                initial = BestFitLayoutSolver(
+                    copy.deepcopy(self.buffers), size, alignment
+                )
 
             assert isinstance(initial, MemoryPlanSolver)
             convertor = SolverToPermutation(initial)
-            self.initial = convertor.permutation(buffers)
+            self.initial = convertor.permutation(self.buffers)
 
-        self.buffers = buffers
-        self.size = size
-        self.alignment = alignment
-        self.plan = PermutationBasedLayoutSolver(buffers, self.initial, size, alignment)
+        self.plan = NativePermutationLayoutSolver(
+            self.buffers, self.initial, size, alignment
+        )
         self.quality_logs: list[list[float]] = []
         self.temperature_logs: list[list[float]] = []
         self.best_quality = self.plan.quality()
@@ -200,7 +198,7 @@ class SimulatedAnnealingSolverWithBuffers:
         else:
             self.schedule = schedule
         # Let the schedule derive any buffer-dependent parameters (e.g. t0).
-        self.schedule.set_buffers(buffers)
+        self.schedule.set_buffers(self.buffers)
 
         if random is not None:
             self.random = random
@@ -211,6 +209,14 @@ class SimulatedAnnealingSolverWithBuffers:
             # an explicit Random to vary the search (e.g. in benchmarks/tests).
             self.random = rnd.Random(0)
 
+    def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
+        if not self._skip_solve:
+            self.solve()
+            self.finalize()
+        # The annealer mutates the buffer objects in place, so the caller's full
+        # list (barred buffers included, still at address=None) is the result.
+        return list(self._all_buffers)
+
     def finalize(self) -> None:
         self.plan.finalize()
 
@@ -218,8 +224,8 @@ class SimulatedAnnealingSolverWithBuffers:
         """True once every buffer is fully allocated below capacity.
 
         Quality is then at its upper bound -- each buffer already contributes
-        its full :func:`buffer_quality`, so no rotation or swap can improve it
-        and the search can stop.
+        its full use-weighted size, so no rotation or swap can improve it and
+        the search can stop.
         """
         return self.plan.count_allocated() == len(self.buffers)
 
@@ -234,7 +240,7 @@ class SimulatedAnnealingSolverWithBuffers:
         # Commit the best permutation seen, so finalize() writes it rather than
         # whatever state annealing happened to end in.
         if self.plan.permutation != self.best_permutation:
-            self.plan = PermutationBasedLayoutSolver(
+            self.plan = NativePermutationLayoutSolver(
                 self.buffers, list(self.best_permutation), self.size, self.alignment
             )
 
@@ -253,7 +259,11 @@ class SimulatedAnnealingSolverWithBuffers:
             temperature_log.append(temperature)
             if quality > self.best_quality:
                 self.best_quality = quality
-                self.best_permutation = copy.copy(self.plan.permutation)
+                # ``list(...)``, not ``copy.copy(...)``: ``plan.permutation`` is a
+                # live view of the packer's order, so the best-so-far snapshot has
+                # to be detached or the comparison in :meth:`solve` that decides
+                # whether to rebuild would be vacuously equal.
+                self.best_permutation = list(self.plan.permutation)
 
             if self._is_optimal():
                 # All buffers fit: quality is maximal, so stop cooling early --
@@ -291,22 +301,19 @@ class SimulatedAnnealingSolverWithBuffers:
         if j == len(perm) - 1:
             j = len(perm) - 2
 
-        def _top_or_inf(p: int) -> float:
-            # Exclusive top (address + size) of buffer ``p``, or +inf when ``p``
-            # is evicted (address is None). An evicted buffer sorts as if it sits
-            # arbitrarily high, so it is treated as "above" any placed buffer and
-            # is never reordered below one; two placed buffers compare by their
-            # real tops, unchanged from before eviction used None.
-            addr = plan.addresses[p]
-            if addr is None:
-                return math.inf
-            return addr + self.buffers[p].size
+        # ``plan.top_or_inf`` is the packer's own accessor: the exclusive top
+        # (address + size) of a buffer, or +inf when it is evicted. An evicted
+        # buffer sorts as if it sits arbitrarily high, so it is treated as "above"
+        # any placed buffer and never reordered below one. It reads the plan-local
+        # size rather than ``self.buffers[p].size``, so it stays correct once a
+        # co-optimizer drives ``resize``.
+        top_or_inf = plan.top_or_inf
 
         while i <= j:
             pi = perm[i]
             pi1 = perm[i + 1]
 
-            if (not plan.overlaps(pi, pi1)) and _top_or_inf(pi) > _top_or_inf(pi1):
+            if (not plan.overlaps(pi, pi1)) and top_or_inf(pi) > top_or_inf(pi1):
                 # Swap buffers pi and pi1. This makes no difference for the quality
                 # of the result *now*, but it makes it easier to rotate to an
                 # improved state.
